@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  # Actions 页面里的 Run workflow：没改代码也想重跑一遍时用
+  workflow_dispatch:
 
 permissions:
   contents: read
