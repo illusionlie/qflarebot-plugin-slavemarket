@@ -52,7 +52,9 @@ export async function rankingInfo(game: Game): Promise<GameReply> {
 
 /**
  * 参加排位赛（上游 slaveRanking.js）。上游的奖励只有 |分数变化| × 0.1，配置里的基础奖励、胜利加成、
- * 段位倍率都没用上；这里按配置的说明算：(基础奖励 + |分数变化| × 0.1) × 赛前段位倍率，赢了再 × (1 + 胜利加成)
+ * 段位倍率都没用上；这里按配置的说明算：(基础奖励 + |分数变化| × 0.1) × 赛前段位倍率，赢了再 × (1 + 胜利加成)。
+ * 胜率也看身价：奴隶身价是对手「身价」（对手分数 × ranking_npc_value_scale）的 2 倍，胜率就 +ranking_value_bonus，
+ * 一半就 −，夹在 30% ~ 70% 之间，再乘事件效果。Elo（K = 32）和匹配不变
  */
 export async function joinRanking(game: Game, tokens: TargetToken[]): Promise<GameReply> {
   const target = await resolveTarget(tokens[0], mySlaves(game))
@@ -71,7 +73,12 @@ export async function joinRanking(game: Game, tokens: TargetToken[]): Promise<Ga
     const tierBefore = tierOf(rank.score)
     const event = sample(EVENTS)
     const opponent = matchOpponent(rank.score)
-    const win = Math.random() < 0.5 * event.effect
+    // 身价非正（或对手身价非正）时比值按 1 算，shift 为 0，回到五五开
+    const npcValue = opponent.score * cfg.ranking_npc_value_scale
+    const ratio = slave.value > 0 && npcValue > 0 ? slave.value / npcValue : 1
+    const shift = cfg.ranking_value_bonus * Math.log2(ratio)
+    const p = Math.min(0.7, Math.max(0.3, 0.5 + shift)) * event.effect
+    const win = Math.random() < p
     const diff = scoreChange(rank.score, opponent.score, win)
     rank.score += diff
     rank.matches++

@@ -1,17 +1,25 @@
 import type { ScopedDB } from '@qqbot/sdk'
 import type { Config } from './config.js'
-import { type Player, type PlayerData, type PlayerRow, bankOf, nameOf, toPlayer } from './model.js'
+import { type Player, type PlayerData, type PlayerRow, bankOf, nameOf, round2, toPlayer } from './model.js'
 import { CALENDAR_WEEK, type WeekBoundary, weekIndex } from './time.js'
 
 /**
- * 一共两张表，都只有主键、没有二级索引（WITHOUT ROWID），写一行就只算一行：
+ * 一共三张表，都只有主键、没有二级索引（WITHOUT ROWID），写一行就只算一行：
  *
  * - {players}：每群每人一行，不按期分行。每周重置不动它，见 model.ts 的 toPlayer；
  *   active_week 是最后一次写入的自然周，清理长期不玩的人用
  * - {groups}：每群一行，记当前第几期、这一期属于第几周，以及上一期的排行榜（每次覆盖写）
+ * - {pools}：每群一行，只记群奖池当前有多少钱。换期时算出的奖金名单不在这张表里：
+ *   它随上一期的榜存在 {groups}.board，和新期号在同一条语句里落库、每次换期整体覆盖
  *
  * 所有查询都按主键前缀扫本群的行，只花读额度。
  */
+/** 单独拎出来：initSchema 建一次，老版本机器人上第一次用到时还能补建（见 withPools） */
+const POOLS_DDL = `CREATE TABLE IF NOT EXISTS {pools} (
+      group_id TEXT PRIMARY KEY,
+      amount REAL NOT NULL
+    ) WITHOUT ROWID;`
+
 export async function initSchema(db: ScopedDB): Promise<void> {
   await db.exec(`
     CREATE TABLE IF NOT EXISTS {players} (
@@ -35,6 +43,8 @@ export async function initSchema(db: ScopedDB): Promise<void> {
       started_at INTEGER NOT NULL,
       board TEXT
     ) WITHOUT ROWID;
+
+    ${POOLS_DDL}
   `)
 }
 
@@ -50,15 +60,17 @@ export interface BoardEntry {
   n: number
 }
 
+/** 信用等级榜：没有存款概念了，只比等级 */
 export interface BankEntry {
   id: string
   name: string
   level: number
-  balance: number
 }
 
 /** 一期结束时的四个榜，存在 {groups}.board，只留最近一期 */
 export interface Board {
+  /** 哪一期的榜 */
+  season: number
   startedAt: number
   endedAt: number
   playerCount: number
@@ -66,6 +78,8 @@ export interface Board {
   value: BoardEntry[]
   slaves: BoardEntry[]
   bank: BankEntry[]
+  /** 这一期结束时群奖池怎么分的；没得发就是 null */
+  prize: FundPrize | null
 }
 
 const BOARD_SIZE = 15
@@ -79,19 +93,18 @@ async function buildBoard(db: ScopedDB, groupId: string, season: number, started
   const players = rows.map((r) => toPlayer(r, r.user_id, season, cfg))
   const slaveCount = new Map<string, number>()
   for (const p of players) if (p.master) slaveCount.set(p.master, (slaveCount.get(p.master) ?? 0) + 1)
+  // 同身价按 openid 排，和市场（trade.ts 的 marketOrder）一个口径：榜上第 3 名和市场里排第 3 的才是同一个人
   const top = (key: (p: Player) => number): BoardEntry[] =>
     players
       .map((p) => ({ id: p.id, name: nameOf(p), n: key(p) }))
-      .sort((a, b) => b.n - a.n)
+      .sort((a, b) => b.n - a.n || a.id.localeCompare(b.id))
       .slice(0, BOARD_SIZE)
   const bank = players
-    .map((p) => {
-      const b = bankOf(p, cfg, now)
-      return { id: p.id, name: nameOf(p), level: b.level, balance: b.balance }
-    })
-    .sort((a, b) => b.level - a.level || b.balance - a.balance)
+    .map((p) => ({ id: p.id, name: nameOf(p), level: bankOf(p, cfg, now).level }))
+    .sort((a, b) => b.level - a.level || a.id.localeCompare(b.id))
     .slice(0, BOARD_SIZE)
   return {
+    season,
     startedAt,
     endedAt: now,
     playerCount: players.length,
@@ -99,7 +112,124 @@ async function buildBoard(db: ScopedDB, groupId: string, season: number, started
     value: top((p) => p.value),
     slaves: top((p) => slaveCount.get(p.id) ?? 0).filter((e) => e.n > 0),
     bank,
+    prize: null,
   }
+}
+
+// ─── 群奖池 ──────────────────────────────────────────────────────────────────
+
+export interface PrizeWinner {
+  id: string
+  name: string
+  amount: number
+  /** 身价榜上的名次 */
+  rank: number
+}
+
+/**
+ * 一期结束时群奖池怎么分的。只存一处：随榜写在 {groups}.board 里。它和新期号在同一条语句里落库、
+ * 每次换期整体覆盖，所以不可能残留更早一期的名单——不然隔一期的旧获奖者过了重置、看不到「领过」的标记，能再领一遍。
+ * /领取利息 按它发（commands/bank.ts）
+ */
+export interface FundPrize {
+  /** 结束的那一期 */
+  season: number
+  total: number
+  winners: PrizeWinner[]
+}
+
+interface Slot {
+  rate: number
+  entry: BoardEntry
+  rank: number
+}
+
+/**
+ * 把奖池分给身价榜前几名（fund_payout_top1 / top2 / top3）。只在有人的名额之间归一化（榜上不够三个人时，
+ * 空着的名额不占比例），整池分完；四舍五入的零头记在最后一个名额上，分出去的加起来正好是奖池。
+ * 奖池是空的、或者一个能发的名额都没有就返回 null
+ */
+export function prizeOf(board: Board, amount: number, cfg: Config): FundPrize | null {
+  const rates = [cfg.fund_payout_top1, cfg.fund_payout_top2, cfg.fund_payout_top3]
+  const slots: Slot[] = []
+  rates.forEach((rate, i) => {
+    const entry = board.value[i]
+    if (rate > 0 && entry) slots.push({ rate, entry, rank: i + 1 })
+  })
+  if (!(amount > 0) || !slots.length) return null
+  const total = slots.reduce((s, x) => s + x.rate, 0)
+  let paid = 0
+  const winners = slots.map((s, i) => {
+    const share = i === slots.length - 1 ? Math.max(0, round2(amount - paid)) : round2((amount * s.rate) / total)
+    paid = round2(paid + share)
+    return { id: s.entry.id, name: s.entry.name, amount: share, rank: s.rank }
+  })
+  return { season: board.season, total: round2(amount), winners }
+}
+
+/**
+ * v0.7.0 以前的机器人升级插件后不重跑 onInstall（框架 d143732 才改成按版本跑），从 0.1.x 升上来的部署里 {pools}
+ * 还没建。换期要读奖池，不处理的话每条命令都会在 loadSeason 上报错，整个插件废掉。
+ * 所以碰奖池的语句第一次撞上 no such table 就地补建一次再重来；别的错误（D1 抖动之类）照常抛出去
+ */
+async function withPools<T>(db: ScopedDB, op: () => Promise<T>): Promise<T> {
+  try {
+    return await op()
+  } catch (err) {
+    if (!/no such table/i.test(err instanceof Error ? err.message : String(err))) throw err
+    await db.exec(POOLS_DDL)
+    return op()
+  }
+}
+
+/** 群奖池现在有多少钱。表里是浮点连加（0.1 + 0.2 那种尾巴），读出来取整到分 */
+export function fundAmount(db: ScopedDB, groupId: string): Promise<number> {
+  return withPools(db, async () => {
+    const row = await db.first<{ amount: number }>('SELECT amount FROM {pools} WHERE group_id = ?;', groupId)
+    return row ? round2(row.amount) : 0
+  })
+}
+
+/** 一笔钱进群奖池：没有行就建 */
+export function addFund(db: ScopedDB, groupId: string, amount: number): Promise<void> {
+  return withPools(db, async () => {
+    await db.run(
+      'INSERT INTO {pools} (group_id, amount) VALUES (?, ?) ON CONFLICT (group_id) DO UPDATE SET amount = amount + excluded.amount;',
+      groupId,
+      amount,
+    )
+  })
+}
+
+// ─── 贫困线 ──────────────────────────────────────────────────────────────────
+
+/**
+ * 贫困线：身价低于初始身价的人里排最后 n 个（和第 n 名并列的都算）。
+ * n <= 0 或没人跌破初始身价时是空集。纯函数，市场那边已经加载了全群玩家，直接在内存里算
+ */
+export function poorOf(players: Pick<Player, 'id' | 'value'>[], cfg: Config): Set<string> {
+  const out = new Set<string>()
+  if (cfg.poverty_count <= 0) return out
+  const below = players
+    .filter((p) => p.value < cfg.reset_base_value)
+    .sort((a, b) => a.value - b.value || a.id.localeCompare(b.id))
+  // 跌破初始身价的不足 n 个时，他们全都在「最后 n 个」里
+  const edge = below[Math.min(cfg.poverty_count, below.length) - 1]
+  if (!edge) return out
+  for (const p of below) if (p.value <= edge.value) out.add(p.id)
+  return out
+}
+
+/** 本群这一期的贫困线，一条 SQL 取身价低于初始身价的人 */
+export async function loadPoor(db: ScopedDB, groupId: string, season: number, cfg: Config): Promise<Set<string>> {
+  if (cfg.poverty_count <= 0) return new Set()
+  const rows = await db.all<Pick<Player, 'id' | 'value'>>(
+    'SELECT user_id AS id, value FROM {players} WHERE group_id = ? AND season = ? AND value < ?;',
+    groupId,
+    season,
+    cfg.reset_base_value,
+  )
+  return poorOf(rows, cfg)
 }
 
 // ─── 群与期 ──────────────────────────────────────────────────────────────────
@@ -139,8 +269,9 @@ function stateOf(row: GroupRow): GroupState {
 }
 
 /**
- * 进入新的一期：把上一期的四个榜算好，和新期号一起写进群的那一行——每群每期只写这 1 行，
- * 玩家行一行不动。带 `season = 旧期号` 条件，几个 isolate 同时进来只有一个写得进去
+ * 进入新的一期：把上一期的四个榜和群奖池的结算算好，和新期号一起写进群的那一行——每群每期只写这 1 行，
+ * 玩家行一行不动；奖金名单随榜一起写进同一条语句。带 `season = 旧期号` 条件，几个 isolate 同时进来只有一个写得进去；
+ * 奖池那一行也只在抢到换期时才动，不然两个 isolate 会把同一笔钱发两遍
  */
 async function advance(
   db: ScopedDB,
@@ -151,6 +282,8 @@ async function advance(
   cfg: Config,
 ): Promise<{ state: GroupState; board: Board | null }> {
   const board = await buildBoard(db, groupId, row.season, row.started_at, now, cfg)
+  const settled = prizeOf(board, await fundAmount(db, groupId), cfg)
+  board.prize = settled
   const res = await db.run(
     'UPDATE {groups} SET season = season + 1, week = ?, started_at = ?, board = ? WHERE group_id = ? AND season = ?;',
     week,
@@ -160,6 +293,10 @@ async function advance(
     row.season,
   )
   if (res.changes > 0) {
+    // 只扣掉这次分出去的数，不清零：读金额到写群行之间进池的税（旧期尾巴上的）留给下一期，不会凭空消失
+    if (settled) {
+      await db.run('UPDATE {pools} SET amount = MAX(0, amount - ?) WHERE group_id = ?;', settled.total, groupId)
+    }
     return { state: { season: row.season + 1, week, startedAt: now, exists: true, board }, board }
   }
   // 别的 isolate 抢先换了期
@@ -312,13 +449,16 @@ export async function removeMember(db: ScopedDB, groupId: string, userId: string
 
 /**
  * 清理长期不玩的数据：`weeks` 个自然周没有任何写入的玩家行（每周重置开着时它们早就过期了），
- * 以及已经没有玩家的群。每行一辈子只会被删一次；没有索引，扫描只花读额度
+ * 以及已经没有玩家的群（群的那一行和奖池那一行）。每行一辈子只会被删一次；没有索引，扫描只花读额度
  */
-export async function prune(db: ScopedDB, now: number, weeks: number): Promise<{ players: number; groups: number }> {
+export async function prune(db: ScopedDB, now: number, weeks: number): Promise<{ players: number; groups: number; pools: number }> {
   const before = weekIndex(now, CALENDAR_WEEK) - weeks
   const players = await db.run('DELETE FROM {players} WHERE active_week < ?;', before)
   const groups = await db.run(
     'DELETE FROM {groups} WHERE NOT EXISTS (SELECT 1 FROM {players} p WHERE p.group_id = {groups}.group_id);',
   )
-  return { players: players.changes, groups: groups.changes }
+  const pools = await withPools(db, () =>
+    db.run('DELETE FROM {pools} WHERE NOT EXISTS (SELECT 1 FROM {players} p WHERE p.group_id = {pools}.group_id);'),
+  )
+  return { players: players.changes, groups: groups.changes, pools: pools.changes }
 }

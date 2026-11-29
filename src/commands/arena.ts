@@ -1,5 +1,5 @@
 import { type Game, type GameReply, noTarget } from '../game.js'
-import { type Player, nameOf, round2, sample } from '../model.js'
+import { type Player, clampValue, nameOf, round2, sample } from '../model.js'
 import type { TargetToken } from '../targets.js'
 import { hoursMinutes } from '../time.js'
 import { mySlaves } from './trade.js'
@@ -20,7 +20,8 @@ function battleProcess(name1: string, name2: string): string[] {
 
 /**
  * 决斗（上游 slaveArena.js）：/决斗 我的奴隶序号 对手。对手可以是 @群友，也可以是自己的另一个奴隶的序号。
- * 上游不管输赢都记一场胜、都发奖励；这里输了记负场、没有奖励（配置本来就叫「获胜奖励」）
+ * 上游不管输赢都记一场胜、都发奖励；这里输了记负场、没有奖励（配置本来就叫「获胜奖励」）。
+ * 参赛费里没作为奖励发回来的那部分进群奖池
  */
 export async function duel(game: Game, tokens: TargetToken[]): Promise<GameReply> {
   const usage = '用法：/决斗 我的奴隶序号 对手（@群友，或你另一个奴隶的序号），例如 /决斗 1 @某人'
@@ -55,9 +56,9 @@ export async function duel(game: Game, tokens: TargetToken[]): Promise<GameReply
     const [winner, loser] = won ? [s1, s2] : [s2, s1]
     const reward = won ? Math.floor(cfg.arena_entry_fee * cfg.arena_reward_rate) : 0
     const up = Math.floor(winner.value * cfg.arena_value_bonus)
-    const down = Math.floor(loser.value * 0.05)
+    const down = Math.floor(loser.value * cfg.arena_value_loss)
     winner.value = round2(winner.value + up)
-    loser.value = round2(Math.max(100, loser.value - down))
+    loser.value = clampValue(loser.value - down, cfg)
     me.currency = round2(me.currency - cfg.arena_entry_fee + reward)
     me.data.battleAt = game.now
     const stats = me.data.battle ?? { wins: 0, losses: 0 }
@@ -73,6 +74,6 @@ export async function duel(game: Game, tokens: TargetToken[]): Promise<GameReply
       `${nameOf(loser)}身价下降${down}，现在为${loser.value}金币`,
       `你的战绩: ${stats.wins}胜 ${stats.losses}负`,
     ]
-    return { save: [me, s1, s2], result: lines.join('\n') }
+    return { save: [me, s1, s2], tax: cfg.arena_entry_fee - reward, result: lines.join('\n') }
   })
 }

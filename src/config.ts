@@ -1,21 +1,52 @@
 /**
  * 面板配置。上游是嵌套的 YAML（buyBack.cooldown 之类），面板遇到嵌套对象会退化成 JSON 文本框，
- * 所以摊平成一层；数值和默认值与上游一致，时间仍按秒填。
+ * 所以摊平成一层；时间仍按秒填。冷却、训练、排位奖励这些没动的数值和默认值与上游一致，
+ * 经济这一块（银行、打工、购买、赎身、抢劫、奖池、贫困线）按 0.2 的规则重定过
  */
 export interface Config {
   buyback_cooldown: number
   buyback_max_times: number
-  buyback_tax_rate: number
+  /** 赎身价 = 身价 × (1 + 溢价) */
+  buyback_premium_rate: number
+  /** 赎身时主人实得 = 身价 × 这个倍数；赎身价里多出来的部分进群奖池 */
+  buyback_master_rate: number
+  buyback_value_bonus: number
 
   rob_cooldown: number
   rob_success_rate: number
+  /** 失败罚金 = min(余额 × 这个比例, rob_max_penalty)，进群奖池 */
   rob_penalty: number
+  /** 赃款 = min(对方余额 × 这个比例 × (1 − 防盗率), rob_max_loot) */
+  rob_loot_rate: number
+  rob_max_loot: number
+  rob_max_penalty: number
+  /** 抢的是自己主人时赃款再乘这个 */
+  rob_master_loot_multi: number
 
   work_cooldown: number
   work_slaveowner_cooldown: number
+  work_base_min: number
+  work_base_max: number
+  work_slave_base_min: number
+  work_slave_base_max: number
+  /** 按身价的那部分收入 = randInt(身价 ÷ divisor_max, 身价 ÷ divisor_min) */
+  work_value_divisor_min: number
+  work_value_divisor_max: number
+  /** 每打一次工身价 + max(work_value_min_gain, floor(身价 × 这个比例)) */
+  work_value_gain_rate: number
+  work_value_min_gain: number
+  /** 奴隶打工的收入里主人拿的比例，其余归奴隶 */
+  work_owner_share: number
+  /** 奴隶打工搞砸时固定掉这么多身价（下限 min_value） */
+  work_fail_value_loss: number
 
   purchase_cooldown: number
+  /** 买方另付的手续费 = 身价 × 这个比例，进群奖池 */
+  purchase_tax_rate: number
+  /** 被买者身价 × (1 + 这个比例)，负数是下降 */
+  purchase_value_change: number
 
+  /** 计息额度：余额里最多这么多钱生息，超出部分不计息（不限制持有） */
   bank_initial_limit: number
   bank_initial_level: number
   bank_upgrade_price_multi: number
@@ -23,6 +54,9 @@ export interface Config {
   bank_initial_upgrade_price: number
   bank_interest_rate: number
   bank_max_interest_hours: number
+  /** 防盗率 = min(bank_protect_max, 信用等级 × bank_protect_per_level) */
+  bank_protect_per_level: number
+  bank_protect_max: number
 
   training_cooldown: number
   training_success_rate: number
@@ -33,10 +67,16 @@ export interface Config {
   arena_entry_fee: number
   arena_reward_rate: number
   arena_value_bonus: number
+  /** 决斗败者身价 − floor(身价 × 这个比例) */
+  arena_value_loss: number
 
   ranking_cooldown: number
   ranking_base_reward: number
   ranking_win_bonus: number
+  /** 排位对手的「身价」= 对手分数 × 这个数 */
+  ranking_npc_value_scale: number
+  /** 排位胜率 = 50% + 这个数 × log2(奴隶身价 ÷ 对手身价)，夹在 30% ~ 70% 之间，再乘当次事件的效果 */
+  ranking_value_bonus: number
   ranking_tier_bonus_bronze: number
   ranking_tier_bonus_silver: number
   ranking_tier_bonus_gold: number
@@ -52,6 +92,15 @@ export interface Config {
   reset_minute: number
   reset_keep_nickname: boolean
   reset_base_value: number
+  /** 身价下限 */
+  min_value: number
+  /** 贫困线：本期身价低于初始身价的人里排最后这么多位；0 = 关闭 */
+  poverty_count: number
+
+  /** 群奖池分给身价榜第 1 / 2 / 3 名的比例（大于 0 的先归一化） */
+  fund_payout_top1: number
+  fund_payout_top2: number
+  fund_payout_top3: number
 
   /** 上游的 ignoreCDUsers：所有冷却对他们无效 */
   ignore_cd_users: string[]
@@ -65,7 +114,7 @@ export interface Config {
 
 const num = (title: string, def: number, extra: Record<string, unknown> = {}) => ({ type: 'number', title, default: def, ...extra })
 const int = (title: string, def: number, extra: Record<string, unknown> = {}) => ({ type: 'integer', title, default: def, ...extra })
-const rate = (title: string, def: number) => num(title, def, { minimum: 0, maximum: 1 })
+const rate = (title: string, def: number, extra: Record<string, unknown> = {}) => num(title, def, { minimum: 0, maximum: 1, ...extra })
 const seconds = (title: string, def: number) => int(`${title}（秒）`, def, { minimum: 0 })
 
 export const configSchema = {
@@ -73,24 +122,57 @@ export const configSchema = {
   properties: {
     buyback_cooldown: seconds('赎身冷却', 86400),
     buyback_max_times: int('每周最多赎身次数', 3, { minimum: 1 }),
-    buyback_tax_rate: rate('赎身税率（0-1）', 0.05),
+    buyback_premium_rate: num('赎身溢价（赎身价 = 身价 × (1 + 这个数)）', 0.5, { minimum: 0 }),
+    buyback_master_rate: num('赎身时主人实得的身价倍数', 1, {
+      minimum: 0,
+      description: '赎身价里比它多出来的部分进群奖池；配得比溢价还高时按溢价封顶，不凭空多出钱',
+    }),
+    buyback_value_bonus: num('赎身后身价提升比例', 0.2, { minimum: 0 }),
 
     rob_cooldown: seconds('抢劫冷却', 600),
     rob_success_rate: rate('抢劫成功率（0-1）', 0.3),
-    rob_penalty: rate('抢劫失败罚金比例（0-1）', 0.1),
+    rob_penalty: rate('抢劫失败罚金比例（按余额，0-1）', 0.1, {
+      description: '罚金 = min(余额 × 这个比例, 抢劫失败最多罚多少)，进群奖池',
+    }),
+    rob_loot_rate: rate('抢劫赃款比例（按对方余额，0-1）', 0.2, {
+      description: '赃款 = min(对方余额 × 这个比例 × (1 − 对方防盗率), 单次抢劫最多抢走多少)',
+    }),
+    rob_max_loot: int('单次抢劫最多抢走多少金币', 200, { minimum: 0 }),
+    rob_max_penalty: int('抢劫失败最多罚多少金币', 50, { minimum: 0 }),
+    rob_master_loot_multi: rate('抢自己主人时的赃款倍率（0-1）', 0.5),
 
     work_cooldown: seconds('打工冷却', 3600),
     work_slaveowner_cooldown: seconds('尊贵的奴隶主打工冷却', 60),
+    work_base_min: int('自己打工的基础工资下限', 10, { minimum: 0 }),
+    work_base_max: int('自己打工的基础工资上限', 100, { minimum: 0 }),
+    work_slave_base_min: int('奴隶打工的基础收入下限', 5, { minimum: 0 }),
+    work_slave_base_max: int('奴隶打工的基础收入上限', 20, { minimum: 0 }),
+    work_value_divisor_min: num('打工身价加成的除数（小：身价 ÷ 它 = 加成上限）', 8, {
+      minimum: 0.01,
+      description: '收入 = 基础工资 + randInt(身价 ÷ 大除数, 身价 ÷ 小除数)，自己打工和奴隶打工都按这个算',
+    }),
+    work_value_divisor_max: num('打工身价加成的除数（大：身价 ÷ 它 = 加成下限）', 15, { minimum: 0.01 }),
+    work_value_gain_rate: rate('打工身价成长比例（每次 +身价 × 这个数）', 0.01),
+    work_value_min_gain: num('每次打工至少涨多少身价', 1, { minimum: 0 }),
+    work_owner_share: rate('奴隶打工收入里主人拿的比例（0-1）', 0.7, { description: '其余归奴隶自己' }),
+    work_fail_value_loss: num('奴隶打工搞砸时掉的身价', 20, { minimum: 0 }),
 
     purchase_cooldown: seconds('购买冷却', 3600),
+    purchase_tax_rate: rate('购买手续费率（按身价，0-1）', 0.1, { description: '买方另付，进群奖池' }),
+    purchase_value_change: num('被买者身价变化比例（负数下降）', -0.05, { minimum: -1 }),
 
-    bank_initial_limit: int('银行初始存储上限', 1000, { minimum: 0 }),
+    bank_initial_limit: int('银行初始计息额度', 1000, {
+      minimum: 0,
+      description: '余额里最多这么多钱生息，超出部分不计息（不限制持有）',
+    }),
     bank_initial_level: int('银行初始信用等级', 1, { minimum: 1 }),
     bank_upgrade_price_multi: num('升级费用倍数', 1.2, { minimum: 1 }),
-    bank_limit_increase_multi: num('存储上限增长倍数', 1.25, { minimum: 1 }),
+    bank_limit_increase_multi: num('计息额度增长倍数', 1.25, { minimum: 1 }),
     bank_initial_upgrade_price: int('初始升级费用', 100, { minimum: 1 }),
     bank_interest_rate: rate('每小时利率（0-1）', 0.01),
     bank_max_interest_hours: int('最多计息小时数', 24, { minimum: 1 }),
+    bank_protect_per_level: rate('每级信用的防盗率（0-1）', 0.1, { description: '防盗率 = min(防盗率上限, 信用等级 × 这个数)' }),
+    bank_protect_max: rate('防盗率上限（0-1）', 0.8),
 
     training_cooldown: seconds('训练冷却', 7200),
     training_success_rate: rate('训练成功率（0-1）', 0.7),
@@ -101,10 +183,16 @@ export const configSchema = {
     arena_entry_fee: int('决斗参赛费用', 50, { minimum: 0 }),
     arena_reward_rate: num('获胜奖励比例（按参赛费用）', 0.2, { minimum: 0 }),
     arena_value_bonus: num('获胜者身价提升比例', 0.1, { minimum: 0 }),
+    arena_value_loss: num('决斗败者身价下降比例', 0.05, { minimum: 0 }),
 
     ranking_cooldown: seconds('排位赛冷却', 3600),
     ranking_base_reward: int('排位赛基础奖励金币', 10, { minimum: 0 }),
     ranking_win_bonus: num('排位赛胜利额外奖励比例', 0.2, { minimum: 0 }),
+    ranking_npc_value_scale: num('排位对手身价倍率（对手身价 = 对手分数 × 这个数）', 0.1, { minimum: 0 }),
+    ranking_value_bonus: num('排位胜率受身价影响的强度', 0.2, {
+      minimum: 0,
+      description: '胜率 = 50% + 这个数 × log2(奴隶身价 ÷ 对手身价)，夹在 30% ~ 70% 之间，再乘当次事件的效果',
+    }),
     ranking_tier_bonus_bronze: num('青铜段位奖励倍率', 1, { minimum: 0 }),
     ranking_tier_bonus_silver: num('白银段位奖励倍率', 1.2, { minimum: 0 }),
     ranking_tier_bonus_gold: num('黄金段位奖励倍率', 1.5, { minimum: 0 }),
@@ -125,6 +213,15 @@ export const configSchema = {
     reset_minute: int('重置分钟（0-59）', 0, { minimum: 0, maximum: 59 }),
     reset_keep_nickname: { type: 'boolean', title: '重置时保留昵称', default: true },
     reset_base_value: int('重置后的基础身价', 100, { minimum: 0 }),
+    min_value: int('身价下限', 10, { minimum: 0 }),
+    poverty_count: int('贫困线人数', 3, {
+      minimum: 0,
+      description: '本期身价低于初始身价的人里排最后 N 位（并列都算）：不能购买奴隶，名下的奴隶会跑路。0 = 关闭',
+    }),
+
+    fund_payout_top1: num('群奖池发给身价榜第 1 名的比例', 0.5, { minimum: 0 }),
+    fund_payout_top2: num('群奖池发给身价榜第 2 名的比例', 0.3, { minimum: 0 }),
+    fund_payout_top3: num('群奖池发给身价榜第 3 名的比例', 0.2, { minimum: 0 }),
 
     ignore_cd_users: {
       type: 'array',

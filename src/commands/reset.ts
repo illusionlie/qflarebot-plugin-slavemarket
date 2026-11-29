@@ -2,7 +2,7 @@ import { type ButtonInput, type OutgoingMessage, type PluginContext, button, key
 import { lastWeekBoard } from '../boards.js'
 import type { Config } from '../config.js'
 import type { Game, GameReply } from '../game.js'
-import { loadSeason, manualReset, resetBoundary } from '../store.js'
+import { fundAmount, loadSeason, manualReset, resetBoundary } from '../store.js'
 import { formatBeijing, isoWeek, weekIndex, weekStart } from '../time.js'
 
 const DAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
@@ -10,7 +10,7 @@ const CONFIRM_MS = 60 * 1000
 const pad = (n: number) => String(n).padStart(2, '0')
 
 /** 奴隶重置状态：「已重置次数」「上次重置」是本群的（上游是全局的） */
-export function resetStatus(game: Game): GameReply {
+export async function resetStatus(game: Game): Promise<GameReply> {
   const cfg = game.cfg
   if (!cfg.weekly_reset_enabled) return '每周重置功能未启用'
   const b = resetBoundary(cfg)
@@ -26,6 +26,7 @@ export function resetStatus(game: Game): GameReply {
     `⏰ 上次重置: ${resets > 0 ? formatBeijing(game.group.startedAt) : '从未重置'}`,
     `💾 保留数据: ${cfg.reset_keep_nickname ? '昵称' : '无'}`,
     `💰 重置身价: ${cfg.reset_base_value}金币`,
+    `🎁 群奖池: 当前${await fundAmount(game.db, game.groupId)}金币，换期时按身价榜前三发放`,
   ].join('\n')
 }
 
@@ -83,27 +84,33 @@ export function resetHelp(): string {
     '🔄 每周重置功能说明:',
     '• 每周自动重置本群所有玩家的游戏数据',
     '• 默认重置时间：每周一 00:00（北京时间）',
-    '• 到点后本群的第一条命令开启新的一周，并附上上周排行榜',
+    '• 到点后本群的第一条命令开启新的一周，并附上上周排行榜和群奖池结算',
     '',
     '📊 重置内容:',
-    '• 金币归零',
+    '• 金币（也就是银行余额）归零',
     '• 清空奴隶列表和主人关系',
     '• 身价重置为初始值',
     '• 清除所有冷却时间',
-    '• 重置银行等级和余额',
+    '• 重置信用等级、计息额度和未领的利息',
     '• 重置竞技排位等级',
     '• 保留昵称（可配置）',
+    '• 上周群奖池的奖金不受影响：获奖者在新的一周里发 /领取利息 照常领',
     '',
     '🎮 相关指令:',
-    '• /奴隶重置状态 - 查看重置系统状态',
+    '• /奴隶重置状态 - 查看重置系统状态和群奖池金额',
     '• /手动奴隶重置 - 手动重置本群（群主、管理员）',
-    '• /上周排行榜 - 查看上周各项排行榜',
+    '• /上周排行榜 - 查看上周各项排行榜和群奖池结算',
     '• /奴隶重置帮助 - 显示此帮助信息',
     '',
     '🏆 排行榜功能:',
     '• 每周重置前自动保存排行榜',
-    '• 包含金币、身价、奴隶数量、银行等级排行',
+    '• 包含金币、身价、奴隶数量、信用等级排行',
     '• 可随时查看上周排行榜回顾',
+    '',
+    '🎁 群奖池:',
+    '• 购买手续费、赎身溢价、转账手续费、抢劫失败的罚金、决斗参赛费里没作为奖励发回的部分都进群奖池',
+    '• 每周换期时按身价榜前三 50% / 30% / 20% 发放（面板可调）',
+    '• 关掉每周重置时，奖池只在 /手动奴隶重置 时结算',
     '',
     '⚠️ 注意事项:',
     '• 重置操作不可逆转，只保留上一周的排行榜',

@@ -57,7 +57,8 @@ export interface WorkLine {
   income: string
 }
 
-export function workHtml(lines: WorkLine[], wages: number, expense: string, balance: number): string {
+/** `note` 是汇总下面再补的一行（主人自己的身价成长） */
+export function workHtml(lines: WorkLine[], wages: number, expense: string, balance: number, note = ''): string {
   const css = `
 html{background:#fff}
 body{padding:20px;line-height:1.6;color:#666}
@@ -74,9 +75,11 @@ h1{color:#333;text-align:center;margin:8px 0 20px}
     .map((l) => `<div class="work-report"><p><span class="username">【${esc(l.name)}】</span>${esc(l.work)}<span class="income">${esc(l.income)}</span></p></div>`)
     .join('')
   const exp = expense ? `<div class="expense">${esc(expense)}</div>` : ''
+  // wages 是主人的净得（余额的真实变动），开销比分成大时是负数
+  const extra = note ? `<br>${esc(note)}` : ''
   return page(
     css,
-    `<h1>群友打工报告</h1>${items}${exp}<p class="summary">你总共获取<span class="total-income">${esc(wages)}金币</span>，当前共有<span class="current-balance">${esc(balance)}金币</span></p>`,
+    `<h1>群友打工报告</h1>${items}${exp}<p class="summary">你本次净得<span class="total-income">${esc(wages)}金币</span>（分成 − 开销），当前共有<span class="current-balance">${esc(balance)}金币</span>${extra}</p>`,
   )
 }
 
@@ -174,9 +177,12 @@ export interface MarketRow {
   name: string
   value: number
   master: string
+  /** 在贫困线里：不能购买奴隶，卡片上标出来 */
+  poor?: boolean
 }
 
-export function marketHtml(botId: string, rows: MarketRow[], hidden: number): string {
+/** `tip` 是顶上那行说明（手续费进奖池、贫困线不能买），文字版用同一句 */
+export function marketHtml(botId: string, rows: MarketRow[], hidden: number, tip: string): string {
   const css = `
 html{background:linear-gradient(45deg,#f8f9fa 0%,#e9ecef 100%)}
 body{padding:30px 24px;color:#2B2C34}
@@ -189,15 +195,16 @@ h1{color:#7F5AF0;font-size:44px;letter-spacing:-1px;margin:0 0 6px;text-align:ce
 .row{padding:8px 10px;margin:8px 0 0;background:#f5f5f5;border-radius:10px;font-size:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .status{background:#ffeef0}
 .master{color:#2CB67D;font-weight:600}
+.poor{background:#ffcdd2;color:#b71c1c;font-weight:600}
 .more{text-align:center;color:#666;font-size:20px;margin-top:40px}`
   const cards = rows
     .map(
       (r, i) => `<div class="card"><span class="no">${i + 1}</span><img class="avatar" src="${esc(avatar(botId, r.id))}">
-<div class="row">👤 ${esc(r.name)}</div><div class="row status">💰 身价: ${esc(r.value)}</div><div class="row master">👑 主人: ${esc(r.master || '自由身')}</div></div>`,
+<div class="row">👤 ${esc(r.name)}</div><div class="row status">💰 身价: ${esc(r.value)}</div><div class="row master">👑 主人: ${esc(r.master || '自由身')}</div>${r.poor ? '<div class="row poor">⚠ 贫困线：不能购买奴隶</div>' : ''}</div>`,
     )
     .join('')
   const more = hidden > 0 ? `<p class="more">还有 ${hidden} 人没列出</p>` : ''
-  return page(css, `<h1>✨ 奴隶市场 ✨</h1><p class="tip">未出现在市场里的都只值 100 · 按编号购买：/购买奴隶 编号</p><div class="cards">${cards}</div>${more}`, 'wide')
+  return page(css, `<h1>✨ 奴隶市场 ✨</h1><p class="tip">${esc(tip)}</p><div class="cards">${cards}</div>${more}`, 'wide')
 }
 
 // ─── 上周排行榜（上游是连发 6 条文字，这里合成一张） ─────────────────────────
@@ -242,7 +249,8 @@ h2{margin:0 0 10px;font-size:26px;color:#8ecae6}
 
 export interface HelpGroup {
   title: string
-  items: Array<{ emoji: string; command: string; desc: string; example: string }>
+  /** `example` 省略时是纯说明条目（规则说明那种，没有指令可演示） */
+  items: Array<{ emoji: string; command: string; desc: string; example?: string }>
 }
 
 export function helpHtml(groups: HelpGroup[]): string {
@@ -261,7 +269,12 @@ dd.example{font-style:italic;color:#ddd;font-size:14px;border-left:3px solid rgb
   const body = groups
     .map(
       (g) => `<div class="group"><h2>${esc(g.title)}</h2><dl>${g.items
-        .map((it) => `<dt><span class="emoji">${it.emoji}</span>${esc(it.command)}</dt><dd>${esc(it.desc)}</dd><dd class="example">示例：${esc(it.example)}</dd>`)
+        .map(
+          (it) =>
+            `<dt><span class="emoji">${it.emoji}</span>${esc(it.command)}</dt><dd>${esc(it.desc)}</dd>${
+              it.example ? `<dd class="example">示例：${esc(it.example)}</dd>` : ''
+            }`,
+        )
         .join('')}</dl></div>`,
     )
     .join('')
