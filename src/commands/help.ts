@@ -50,7 +50,7 @@ function rules(cfg: Config): HelpGroup {
     {
       emoji: '🦹',
       command: '抢劫',
-      desc: `抢到的钱按对方的防盗率打折。可以 @ 自己的主人下手，赃款 ×${cfg.rob_master_loot_multi}`,
+      desc: `抢到的钱按对方的防盗率打折。可以 @ 自己的主人下手，赃款 ×${cfg.rob_master_loot_multi}。这是拼命的买卖：抢到了自己也掉身价（-${pct(cfg.rob_success_value_loss)}）；失败罚钱进群奖池，拿不出钱就掉身价（-${pct(cfg.rob_fail_value_loss)}）`,
     },
     {
       emoji: '🎁',

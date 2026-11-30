@@ -61,7 +61,7 @@ export default definePlugin<Config>({
     抢劫: {
       aliases: ['打劫'],
       usage: '/抢劫 或 /抢劫 @群友',
-      description: '自己的主人也能抢，赃款打折',
+      description: '抢到掉身价；失败罚钱或掉身价',
       handler: play((g) => rob.rob(g)),
     },
 

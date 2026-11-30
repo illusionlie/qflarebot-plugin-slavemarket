@@ -59,7 +59,7 @@
         "打劫"
       ],
       "usage": "/抢劫 或 /抢劫 @群友",
-      "description": "自己的主人也能抢，赃款打折"
+      "description": "抢到掉身价；失败罚钱或掉身价"
     },
     {
       "name": "升级信用",
@@ -252,6 +252,19 @@
         "default": 0.5,
         "minimum": 0,
         "maximum": 1
+      },
+      "rob_success_value_loss": {
+        "type": "number",
+        "title": "抢劫成功时自己的身价下降比例",
+        "default": 0.05,
+        "minimum": 0
+      },
+      "rob_fail_value_loss": {
+        "type": "number",
+        "title": "抢劫失败又拿不出罚款时的身价下降比例",
+        "default": 0.05,
+        "minimum": 0,
+        "description": "失败先罚钱；罚金凑不满 1 金币就算没钱，改扣身价"
       },
       "work_cooldown": {
         "type": "integer",
@@ -659,6 +672,8 @@
     "rob_max_loot": 200,
     "rob_max_penalty": 50,
     "rob_master_loot_multi": 0.5,
+    "rob_success_value_loss": 0.05,
+    "rob_fail_value_loss": 0.05,
     "work_cooldown": 3600,
     "work_slaveowner_cooldown": 60,
     "work_base_min": 10,

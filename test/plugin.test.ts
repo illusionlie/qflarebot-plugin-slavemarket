@@ -788,15 +788,17 @@ describe('贫困线', () => {
 })
 
 describe('抢劫', () => {
-  it('不 @ 时随机挑别人，不会抽到自己；赃款按对方的防盗率打折', async () => {
+  it('不 @ 时随机挑别人，不会抽到自己；赃款按对方的防盗率打折；抢到了自己也掉身价', async () => {
     await give('alice', 0)
     await give('bob', 300)
     vi.spyOn(Math, 'random').mockReturnValue(0)
     const [s, rows] = await run('抢劫')
-    // min(300 × 20% × (1 − 10%), 200)
-    expect(text(s)).toBe('抢劫成功！你从bob那里抢到了54金币')
+    // min(300 × 20% × (1 − 10%), 200)；身价 100 掉 5%
+    expect(text(s)).toBe('抢劫成功！你从bob那里抢到了54金币\n下手时被人认了出来，你的身价下降5，现在为95金币')
     expect((await player('alice')).currency).toBe(54)
+    expect((await player('alice')).value).toBe(95)
     expect((await player('bob')).currency).toBe(246)
+    expect((await player('bob')).value).toBe(100) // 被抢的人不掉身价
     expect(rows).toBe(2)
   })
 
@@ -809,7 +811,9 @@ describe('抢劫', () => {
     // 群里只有主人和自己：不 @ 挑不到人
     expect(text(await cmd('抢劫', '', { id: 'bob', name: '鲍勃' }))).toBe('现在还没有可以抢劫的人')
     const [s, rows] = await run('抢劫', '', { id: 'bob', name: '鲍勃', at: [{ id: 'alice', name: '爱丽丝' }] })
-    expect(text(s)).toBe('你居然对自己的主人下手！\n抢劫成功！你从爱丽丝那里抢到了27金币') // 54 × 0.5
+    // 54 × 0.5；鲍勃被买过一次身价是 95，再掉 floor(95 × 5%) = 4
+    expect(text(s)).toBe('你居然对自己的主人下手！\n抢劫成功！你从爱丽丝那里抢到了27金币\n下手时被人认了出来，你的身价下降4，现在为91金币')
+    expect((await player('bob')).value).toBe(91)
     expect((await player('bob')).currency).toBe(100 + 27)
     expect((await player('alice')).currency).toBe(300 - 27)
     expect(rows).toBe(2)
@@ -839,7 +843,7 @@ describe('抢劫', () => {
     const before = raw('bob')
     vi.spyOn(Math, 'random').mockReturnValue(0)
     const [s, rows] = await run('抢劫', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
-    expect(text(s)).toBe('抢劫成功！你从鲍勃那里抢到了0金币')
+    expect(text(s)).toBe('抢劫成功！你从鲍勃那里抢到了0金币\n下手时被人认了出来，你的身价下降5，现在为95金币')
     expect(rows).toBe(1) // 只有自己那一行（记冷却）
     expect(raw('bob')).toEqual(before)
     expect(await fund()).toBe(0)
@@ -851,6 +855,45 @@ describe('抢劫', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0)
     const s = await cmd('抢劫', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
     expect(text(s)).toContain('抢到了12金币') // 300 × 20% × (1 − 80%)
+  })
+
+  it('失败又拿不出罚款：罚金凑不满 1 金币就算没钱，改扣身价，不动对方也不进奖池', async () => {
+    await give('alice', 0, '爱丽丝')
+    await give('bob', 300, '鲍勃')
+    const before = raw('bob')
+    vi.spyOn(Math, 'random').mockReturnValue(0.99)
+    const [s, rows] = await run('抢劫', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(s)).toBe('抢劫失败！你一分钱都拿不出来，只能拿身价抵：下降5，现在为95金币')
+    expect((await player('alice')).currency).toBe(0)
+    expect((await player('alice')).value).toBe(95)
+    expect(raw('bob')).toEqual(before)
+    expect(await fund()).toBe(0)
+    expect(rows).toBe(1)
+
+    // 冷却过后手里只有几毛钱：罚金凑不满 1 块，照样按没钱算
+    await give('alice', 5)
+    vi.setSystemTime(WED + 10 * 60 * 1000)
+    const again = await run('抢劫', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(again[0])).toBe('抢劫失败！你一分钱都拿不出来，只能拿身价抵：下降4，现在为91金币')
+    expect((await player('alice')).currency).toBe(5)
+    expect(await fund()).toBe(0)
+  })
+
+  it('掉不动身价时文案里不提；两个比例配成 0 就不掉', async () => {
+    await give('alice', 0, '爱丽丝', { value: 11 })
+    await give('bob', 300, '鲍勃')
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const s = await run('抢劫', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
+    // floor(11 × 5%) = 0：掉不动
+    expect(text(s[0])).toBe('抢劫成功！你从鲍勃那里抢到了54金币')
+    expect((await player('alice')).value).toBe(11)
+
+    config = { ...defaultConfig, rob_success_value_loss: 0, rob_fail_value_loss: 0 }
+    await give('carol', 0, '卡罗尔')
+    vi.spyOn(Math, 'random').mockReturnValue(0.99)
+    const off = await run('抢劫', '', { id: 'carol', name: '卡罗尔', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(off[0])).toBe('抢劫失败！你一分钱都拿不出来，拿不出罚款，也没什么可扣的')
+    expect((await player('carol')).value).toBe(100)
   })
 })
 

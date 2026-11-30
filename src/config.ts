@@ -22,6 +22,10 @@ export interface Config {
   rob_max_penalty: number
   /** 抢的是自己主人时赃款再乘这个 */
   rob_master_loot_multi: number
+  /** 抢到了自己的身价也掉：− floor(身价 × 这个比例) */
+  rob_success_value_loss: number
+  /** 抢劫失败又拿不出罚款（罚不出 1 金币）时，改扣身价：− floor(身价 × 这个比例) */
+  rob_fail_value_loss: number
 
   work_cooldown: number
   work_slaveowner_cooldown: number
@@ -140,6 +144,11 @@ export const configSchema = {
     rob_max_loot: int('单次抢劫最多抢走多少金币', 200, { minimum: 0 }),
     rob_max_penalty: int('抢劫失败最多罚多少金币', 50, { minimum: 0 }),
     rob_master_loot_multi: rate('抢自己主人时的赃款倍率（0-1）', 0.5),
+    rob_success_value_loss: num('抢劫成功时自己的身价下降比例', 0.05, { minimum: 0 }),
+    rob_fail_value_loss: num('抢劫失败又拿不出罚款时的身价下降比例', 0.05, {
+      minimum: 0,
+      description: '失败先罚钱；罚金凑不满 1 金币就算没钱，改扣身价',
+    }),
 
     work_cooldown: seconds('打工冷却', 3600),
     work_slaveowner_cooldown: seconds('尊贵的奴隶主打工冷却', 60),
