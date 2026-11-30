@@ -3,6 +3,7 @@ import type { Config } from '../config.js'
 import { type Game, type GameReply, runGame } from '../game.js'
 import { type Player, randInt, round2 } from '../model.js'
 import { positiveInt } from '../targets.js'
+import { amount } from '../text.js'
 import { hms } from '../time.js'
 
 /** 按键数据里的颜色码：红 / 黑 / 绿 */
@@ -103,18 +104,29 @@ export function parseRound(data: string): Round | undefined {
   return { color: code, bet, expireAt, owner, groupId }
 }
 
-const USAGE = [
-  '用法：',
-  '/轮盘 —— 发一个九宫格，点一格开转',
-  '/轮盘 金额 —— 发一排颜色，点一个开转',
-  '/轮盘 金额 红 —— 直接开（红 / 黑 / 绿，金额和颜色先后随意）',
-  '发不出按键时，直接打字：/轮盘 金额 红',
-].join('\n')
+/** 示例直接用配置的有效金额；命令参数不加千分位。 */
+export function rouletteExample(cfg: Config, bet = cfg.roulette_min_bet): string | undefined {
+  if (!Number.isSafeInteger(bet) || bet < 1 || bet < cfg.roulette_min_bet || bet > cfg.roulette_max_bet) return undefined
+  return `/轮盘 ${bet} 红`
+}
+
+function usage(cfg: Config): string {
+  const example = rouletteExample(cfg)
+  return [
+    '🎲 轮盘 · 下注意法',
+    '/轮盘：从九宫格选金额和颜色',
+    '/轮盘 金额：从按键选颜色',
+    '/轮盘 金额 红：直接开（红、黑、绿均可，金额和颜色顺序不限）',
+    example ? `按键用不了时，直接发 ${example}` : '当前没有可用下注金额，请联系管理员。',
+  ].join('\n')
+}
 
 /** 低于下限、高于上限时的提示；合格返回空串 */
 function rangeProblem(bet: number, cfg: Config): string {
-  if (bet < cfg.roulette_min_bet) return `押得太少了：一注至少${cfg.roulette_min_bet}金币`
-  if (bet > cfg.roulette_max_bet) return `押得太多了：一注最多${cfg.roulette_max_bet}金币`
+  const example = rouletteExample(cfg)
+  const hint = example ? `换个金额：${example}` : '请联系管理员检查下注限额。'
+  if (bet < cfg.roulette_min_bet) return `🎲 轮盘 · 下注太少\n每注至少 ${amount(cfg.roulette_min_bet)} 金币\n${hint}`
+  if (bet > cfg.roulette_max_bet) return `🎲 轮盘 · 下注太多\n每注最多 ${amount(cfg.roulette_max_bet)} 金币\n${hint}`
   return ''
 }
 
@@ -144,19 +156,24 @@ async function spin(game: Game, bet: number, color: Color, round?: number): Prom
   const tax = round2(profit * cfg.roulette_tax_rate)
   const net = round2(profit - tax)
   if (back < bet || tax < 0 || tax > profit || ![back, profit, tax, net].every(safeMoney)) {
-    return { text: '轮盘赔率或抽成配置不合规，请找管理员调整', code: 1 }
+    return { text: '🎲 轮盘 · 暂时无法下注\n赔率或抽成配置有误，请联系管理员。', code: 1 }
   }
   return game.mutate<SpinResult>([game.userId], (ps) => {
     const me = ps.get(game.userId)!
     if (round !== undefined && round <= (me.data.rouletteRound ?? 0)) {
-      return { save: [], result: { text: '这一局已经开过了，要再来一局重新发 /轮盘', code: 3 } }
+      return { save: [], result: { text: '🎲 轮盘 · 本局已开过\n再来一局：/轮盘', code: 3 } }
     }
     const left = cooldownLeft(game, me)
-    if (left > 0) return { save: [], result: { text: `轮盘冷却中，剩余时间：${hms(left)}`, code: 2 } }
-    if (me.currency < bet) return { save: [], result: { text: `余额不足：押${bet}金币，你只有${me.currency}金币`, code: 1 } }
+    if (left > 0) return { save: [], result: { text: `🎲 轮盘 · 冷却中\n${hms(left)}后可再试`, code: 2 } }
+    if (me.currency < bet) {
+      const example = rouletteExample(cfg)
+      const hint = example && me.currency >= cfg.roulette_min_bet ? `换个金额：${example}` : '可发 /打工 赚金币。'
+      return { save: [], result: { text: `🎲 轮盘 · 余额不足\n下注 ${amount(bet)} 金币 · 余额 ${amount(me.currency)}\n${hint}`, code: 1 } }
+    }
     const winBalance = round2(me.currency + net)
     if (!safeMoney(me.currency) || !safeMoney(winBalance)) {
-      return { save: [], result: { text: '这笔下注可能超出余额上限，请换个金额', code: 1 } }
+      const example = bet > cfg.roulette_min_bet ? rouletteExample(cfg) : undefined
+      return { save: [], result: { text: `🎲 轮盘 · 可能超出余额上限\n${example ? `试试更小的金额：${example}` : '请联系管理员检查下注限额。'}`, code: 1 } }
     }
 
     me.data.rouletteAt = game.now
@@ -165,20 +182,19 @@ async function spin(game: Game, bet: number, color: Color, round?: number): Prom
     const n = randInt(0, SLOTS - 1)
     const landed = colorOf(n)
     const opened = COLORS[landed]
-    const head = `🎲 开出 ${n} · ${opened.emoji}${opened.name}`
+    const detail = `开奖：${n}（${opened.name}） · 下注：${amount(bet)}`
     if (landed !== color) {
       me.currency = round2(me.currency - bet)
-      return { save: [me], result: { text: `${head}\n😢 你押${mine.emoji}${mine.name}，没押中，${bet}金币没了\n现在有${me.currency}金币`, code: 0 } }
+      return { save: [me], result: { text: `🎲 轮盘 · 没押中\n净亏 ${amount(bet)} 金币 · 余额 ${amount(me.currency)}\n\n${detail}\n你押了${mine.name}色`, code: 0 } }
     }
 
     me.currency = winBalance
-    const win = `${head}\n🎉 你押${mine.emoji}${mine.name}，押中了！净赚${net}金币`
-    const balance = `\n现在有${me.currency}金币`
+    const win = `🎲 轮盘 · 押中${mine.name}色\n净赚 ${amount(net)} 金币 · 余额 ${amount(me.currency)}\n\n${detail}`
     return {
       save: [me],
       tax,
-      result: { text: `${win}${tax > 0 ? `（${tax}金币进群奖池）` : ''}${balance}`, code: 0 },
-      taxFailureResult: { text: `${win}（已扣${tax}金币抽成，奖池入账失败）${balance}`, code: 0 },
+      result: { text: `${win}${tax > 0 ? `\n群奖池抽成：${amount(tax)} 金币` : ''}`, code: 0 },
+      taxFailureResult: { text: `${win}\n群奖池抽成：${amount(tax)} 金币（已扣除，奖池入账失败）`, code: 0 },
     }
   })
 }
@@ -219,7 +235,8 @@ async function sendKeyboard(game: Game, bets: number[], lines: string[]): Promis
   const tiers = useTiers ? bets.map((bet, i) => `第${i + 1}档：${bet} 金币`) : []
   const sent = await game.session.reply({ markdown: { content: [...lines, ...tiers].join('\n') }, keyboard: keyboard(rows) })
   if (sent.ok) return undefined
-  return '发不出按键（机器人可能没有 markdown 权限）。直接打字开：/轮盘 金额 红（或 黑、绿）'
+  const example = rouletteExample(game.cfg, bets[0])
+  return `🎲 轮盘 · 按键未发出\n${example ? `直接下注：${example}（也可押黑或绿）` : '请联系管理员检查下注限额。'}`
 }
 
 /**
@@ -231,7 +248,7 @@ async function sendKeyboard(game: Game, bets: number[], lines: string[]): Promis
 export async function roulette(game: Game, args: string[]): Promise<GameReply> {
   if (!args.length) {
     const bets = presetBets(game.cfg)
-    if (!bets.length) return `轮盘的最低下注（${game.cfg.roulette_min_bet}）比最高下注（${game.cfg.roulette_max_bet}）还高，找管理员改好配置再玩`
+    if (!bets.length) return `🎲 轮盘 · 暂无可选下注\n最低 ${amount(game.cfg.roulette_min_bet)} 金币 · 最高 ${amount(game.cfg.roulette_max_bet)} 金币\n请联系管理员检查下注限额。`
     return sendKeyboard(game, bets, [
       `🎲 轮盘 · 点一格开转（${ROUND_MS / 1000} 秒内）`,
       ...oddsLines(game.cfg),
@@ -239,7 +256,7 @@ export async function roulette(game: Game, args: string[]): Promise<GameReply> {
     ])
   }
   const bet = parseBet(args)
-  if (!bet) return USAGE
+  if (!bet) return usage(game.cfg)
   // 金额给了颜色没给：发一排颜色。下注先过一遍上下限，别让人点下去才发现押不了
   if (!bet.color) {
     const range = rangeProblem(bet.amount, game.cfg)
@@ -262,7 +279,7 @@ export async function rouletteButton(input: ButtonInput<Config>): Promise<Outgoi
   if (round.expireAt > now + ROUND_MS) return 1
   if (now > round.expireAt) {
     await interaction.ack(1)
-    return `这一局已经过了 ${ROUND_MS / 1000} 秒，重新发 /轮盘 开一局`
+    return `🎲 轮盘 · 本局已过期\n按键限 ${ROUND_MS / 1000} 秒内使用。重新开局：/轮盘`
   }
   let code: SpinResult['code'] = 1
   const out = await runGame(session, ctx, async (game) => {

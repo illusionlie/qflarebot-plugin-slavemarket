@@ -3,6 +3,7 @@ import type { Game, GameReply } from '../game.js'
 import { round2 } from '../model.js'
 import { type HelpGroup, helpHtml, renderImage } from '../render.js'
 import { everyText } from '../time.js'
+import { rouletteExample } from './roulette.js'
 
 const pct = (rate: number) => `${round2(rate * 100)}%`
 
@@ -151,11 +152,13 @@ export async function help(game: Game): Promise<GameReply> {
   const groups = [rules(game.cfg), ...COMMANDS]
   const url = await renderImage(game.ctx, helpHtml(groups))
   if (url) return { image: { url } }
+  const quick = ['/打工 · 赚金币、涨身价', '/奴隶市场 · 查人和购买编号', '/我的奴隶 · 查余额和名下序号', '/银行信息 · 查利息和奖金']
+  const spin = rouletteExample(game.cfg, 500) ?? rouletteExample(game.cfg)
+  if (spin) quick.push(`${spin} · 直接下注`)
   return [
-    '🌟 奴隶市场帮助 🌟',
-    ...groups.map((g) =>
-      `【${g.title}】\n${g.items.map((it) => (it.example ? `${it.command} - ${it.desc}` : `${it.command}：${it.desc}`)).join('\n')}`,
-    ),
-    '群里 @机器人 时可以不打 /',
+    ['奴隶市场 · 帮助', '群里 @机器人 时可以不打 /'].join('\n'),
+    ['常用指令', ...quick].join('\n'),
+    ...COMMANDS.map((g) => [g.title, ...g.items.map((it) => `${it.command} · ${it.desc}`)].join('\n')),
+    ['规则说明', ...groups[0]!.items.map((it) => `${it.command}：${it.desc}`)].join('\n'),
   ].join('\n\n')
 }

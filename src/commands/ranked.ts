@@ -1,7 +1,8 @@
 import { type Game, type GameReply, noTarget } from '../game.js'
 import { INITIAL_RANK_SCORE, nameOf, round2, sample, tierBonus, tierOf } from '../model.js'
 import type { TargetToken } from '../targets.js'
-import { minutesSeconds } from '../time.js'
+import { amount } from '../text.js'
+import { hms } from '../time.js'
 import { mySlaves, resolveTarget } from './trade.js'
 
 const OPPONENTS = [
@@ -35,18 +36,18 @@ function scoreChange(score: number, opponent: number, win: boolean): number {
   return Math.floor(32 * (win ? 1 - expected : 0 - expected))
 }
 
-const TIER_TABLE = '【段位说明】\n青铜: 0-999分\n白银: 1000-1399分\n黄金: 1400-1799分\n铂金: 1800-2199分\n钻石: 2200分以上'
+const TIER_TABLE = '段位分数\n青铜：0–999 分\n白银：1,000–1,399 分\n黄金：1,400–1,799 分\n铂金：1,800–2,199 分\n钻石：2,200 分以上'
 
 /** 排位赛：看自己奴隶的段位。上游会顺手给没打过的奴隶写一份初始数据，这里现算、不写 */
 export async function rankingInfo(game: Game): Promise<GameReply> {
   const slaves = await mySlaves(game)()
-  if (!slaves.length) return '你还没有奴隶，无法查看排位赛信息'
-  const lines = ['【奴隶排位赛信息】']
+  if (!slaves.length) return '排位赛 · 暂无参赛奴隶\n先发 /购买奴隶 @群友，再报名参赛。'
+  const lines = ['排位赛 · 我的奴隶']
   slaves.forEach((s, i) => {
     const rank = s.data.rank ?? { score: INITIAL_RANK_SCORE, matches: 0 }
-    lines.push(`${i + 1}. ${nameOf(s)}\n段位：${tierOf(rank.score)}\n分数：${rank.score}\n比赛场次：${rank.matches}\n---------------`)
+    lines.push(`${i + 1}. ${nameOf(s)} · ${tierOf(rank.score)} ${amount(rank.score)} 分 · ${amount(rank.matches)} 场`)
   })
-  lines.push(`\n${TIER_TABLE}\n\n发送 /参加排位赛 序号 开始比赛`)
+  lines.push(`\n${TIER_TABLE}\n\n参赛：/参加排位赛 序号`)
   return lines.join('\n')
 }
 
@@ -58,15 +59,15 @@ export async function rankingInfo(game: Game): Promise<GameReply> {
  */
 export async function joinRanking(game: Game, tokens: TargetToken[]): Promise<GameReply> {
   const target = await resolveTarget(tokens[0], mySlaves(game))
-  if (!target) return noTarget(game, '请指定参赛的奴隶：/参加排位赛 序号（发 /我的奴隶 查看序号）或 /参加排位赛 @群友')
+  if (!target) return noTarget(game, '排位赛 · 找不到参赛奴隶\n参赛：/参加排位赛 序号 或 /参加排位赛 @群友\n发 /我的奴隶 查看序号')
   return game.mutate([game.userId, target], (ps) => {
     const me = ps.get(game.userId)!
     const slave = ps.get(target)!
     const cfg = game.cfg
-    if (slave.master !== me.id) return { save: [], result: '你不是该奴隶的主人' }
+    if (slave.master !== me.id) return { save: [], result: '排位赛 · 只能派自己的奴隶参赛\n发 /我的奴隶 查看序号，再发 /参加排位赛 序号' }
     const since = game.now - (me.data.rankingAt ?? 0)
     if (!game.ignoreCd && me.data.rankingAt && since < cfg.ranking_cooldown * 1000) {
-      return { save: [], result: `排位赛冷却中，剩余时间：${minutesSeconds(cfg.ranking_cooldown * 1000 - since)}` }
+      return { save: [], result: `排位赛 · 冷却中\n${hms(cfg.ranking_cooldown * 1000 - since)}后可再试` }
     }
 
     const rank = slave.data.rank ?? { score: INITIAL_RANK_SCORE, matches: 0 }
@@ -90,14 +91,13 @@ export async function joinRanking(game: Game, tokens: TargetToken[]): Promise<Ga
     return {
       save: [me, slave],
       result: [
-        `当前事件：${event.name}（${event.desc}）`,
-        `${nameOf(slave)} VS ${opponent.name}`,
+        win ? '排位赛 · 获胜' : '排位赛 · 落败',
+        `${tierOf(rank.score)} · ${amount(rank.score)} 分（${diff > 0 ? '+' : ''}${amount(diff)}）`,
+        `奖励 ${amount(reward)} 金币 · 余额 ${amount(me.currency)}`,
+        '',
+        `对阵：${nameOf(slave)} vs ${opponent.name} · 第 ${amount(rank.matches)} 场`,
+        `事件：${event.name}（${event.desc}）`,
         `对手特性：${opponent.specialEffect}`,
-        win ? '胜利！' : '失败！',
-        `分数变化: ${diff > 0 ? '+' : ''}${diff}`,
-        `当前分数: ${rank.score}`,
-        `当前段位: ${tierOf(rank.score)}`,
-        `获得奖励: ${reward}金币`,
       ].join('\n'),
     }
   })

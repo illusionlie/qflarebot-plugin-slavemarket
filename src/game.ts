@@ -145,7 +145,7 @@ async function enforcePoverty(game: Game, out: OutgoingMessage[]): Promise<void>
     delete me.data.boughtAt
     return { save: [me], result: name }
   })
-  if (master) out.push(`你的主人${master}身价在本群垫底，你趁机跑路了，现在是自由身`)
+  if (master) out.push(`贫困线 · 恢复自由身\n主人 ${master} 跌入贫困线，你已离开。`)
 
   if (!poor.has(game.userId)) return
   const names = await game.mutate([], async () => {
@@ -157,7 +157,7 @@ async function enforcePoverty(game: Game, out: OutgoingMessage[]): Promise<void>
     }
     return { save: slaves, result: slaves.map(nameOf).join('、') }
   })
-  if (names) out.push(`你的身价在本群垫底（贫困线）：不能购买奴隶，${names}跑路了`)
+  if (names) out.push(`贫困线 · 名下奴隶已离开\n离开：${names}\n暂不能购买奴隶，可用 /打工 提升身价。`)
 }
 
 /**
@@ -170,7 +170,7 @@ export async function runGame(
   ctx: PluginContext<Config>,
   handler: (game: Game) => Promise<GameReply> | GameReply,
 ): Promise<OutgoingMessage[]> {
-  if (session.scene !== 'group') return ['该游戏只能在群内使用']
+  if (session.scene !== 'group') return ['请在 QQ 群里使用这个游戏指令。']
   const out: OutgoingMessage[] = []
   try {
     const now = Date.now()

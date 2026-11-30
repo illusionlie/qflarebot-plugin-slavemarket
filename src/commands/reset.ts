@@ -3,6 +3,7 @@ import { lastWeekBoard } from '../boards.js'
 import type { Config } from '../config.js'
 import type { Game, GameReply } from '../game.js'
 import { fundAmount, loadSeason, manualReset, resetBoundary } from '../store.js'
+import { amount } from '../text.js'
 import { formatBeijing, isoWeek, weekIndex, weekStart } from '../time.js'
 
 const DAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
@@ -17,16 +18,13 @@ export async function resetStatus(game: Game): Promise<GameReply> {
   const next = weekStart(weekIndex(game.now, b) + 1, b)
   const resets = game.group.season - 1
   return [
-    '📊 每周重置状态',
-    '🔄 重置功能: 已启用',
-    `📅 重置时间: 每${DAY_NAMES[b.day]} ${pad(b.hour)}:${pad(b.minute)}`,
-    `🕐 下次重置: ${formatBeijing(next)}`,
-    `📈 当前周数: 第${isoWeek(game.now).week}周`,
-    `🔢 已重置次数: ${resets}次`,
-    `⏰ 上次重置: ${resets > 0 ? formatBeijing(game.group.startedAt) : '从未重置'}`,
-    `💾 保留数据: ${cfg.reset_keep_nickname ? '昵称' : '无'}`,
-    `💰 重置身价: ${cfg.reset_base_value}金币`,
-    `🎁 群奖池: 当前${await fundAmount(game.db, game.groupId)}金币，换期时按身价榜前三发放`,
+    '每周重置 · 已启用',
+    `下次重置：${formatBeijing(next)}（北京时间）`,
+    `固定时间：每${DAY_NAMES[b.day]} ${pad(b.hour)}:${pad(b.minute)} · 当前第 ${isoWeek(game.now).week} 周`,
+    '',
+    `上次重置：${resets > 0 ? formatBeijing(game.group.startedAt) : '从未重置'} · 累计 ${amount(resets)} 次`,
+    `初始身价：${amount(cfg.reset_base_value)} 金币 · ${cfg.reset_keep_nickname ? '保留昵称' : '不保留昵称'}`,
+    `群奖池：${amount(await fundAmount(game.db, game.groupId))} 金币 · 换期按身价榜前三发放`,
   ].join('\n')
 }
 
@@ -52,14 +50,14 @@ export async function manualResetCommand(game: Game, args: string[]): Promise<Ga
   })
   // 机器人没有 markdown 权限时带按键的消息发不出去，退回纯文字
   if (sent.ok) return undefined
-  return '⚠️ 警告：手动重置将清空本群所有玩家的游戏数据！\n确认要执行的话，请发送 /手动奴隶重置 确认'
+  return '手动重置 · 等待确认\n此操作会清空本群所有玩家的游戏进度，不可撤销。\n确认指令：/手动奴隶重置 确认'
 }
 
 async function doReset(ctx: PluginContext<Config>, botId: string, groupId: string, season: number): Promise<GameReply> {
   const now = Date.now()
   const board = await manualReset(ctx.db, groupId, season, now, ctx.config)
   if (!board) return '本群刚刚已经重置过了'
-  const header = `✅ 手动重置完成！\n📊 重置统计:\n✅ 成功重置: ${board.playerCount}个玩家\n⏰ 重置时间: ${formatBeijing(now)}`
+  const header = `手动重置 · 已完成\n已重置 ${amount(board.playerCount)} 名玩家 · ${formatBeijing(now)}（北京时间）`
   return lastWeekBoard(ctx, botId, board, header)
 }
 
@@ -68,8 +66,8 @@ export async function resetButton(input: ButtonInput<Config>): Promise<OutgoingM
   const { session, ctx, buttonData } = input
   const [action, seasonText, expireText, owner] = buttonData.split(':')
   if (session.scene !== 'group' || session.userId !== owner) return 4
-  if (action === 'cancel') return '操作已取消'
-  if (Date.now() > Number(expireText)) return '操作已取消：超时未确认'
+  if (action === 'cancel') return '手动重置已取消，未清空数据。'
+  if (Date.now() > Number(expireText)) return '确认已超时。要重置，请重新发 /手动奴隶重置。'
   // 过了周界还没人发过命令的话，先按正常流程换期，再判断按钮是不是这一期的
   const { state } = await loadSeason(ctx.db, session.targetId, Date.now(), ctx.config)
   if (state.season !== Number(seasonText)) return '本群已经重置过了，这个按钮失效了'

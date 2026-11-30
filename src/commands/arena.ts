@@ -1,7 +1,8 @@
 import { type Game, type GameReply, noTarget } from '../game.js'
 import { type Player, clampValue, nameOf, round2, sample } from '../model.js'
 import type { TargetToken } from '../targets.js'
-import { hoursMinutes } from '../time.js'
+import { amount } from '../text.js'
+import { hms } from '../time.js'
 import { mySlaves } from './trade.js'
 
 /** 按身价差调整胜率：基础 50%，最多 ±30% */
@@ -24,7 +25,7 @@ function battleProcess(name1: string, name2: string): string[] {
  * 参赛费里没作为奖励发回来的那部分进群奖池
  */
 export async function duel(game: Game, tokens: TargetToken[]): Promise<GameReply> {
-  const usage = '用法：/决斗 我的奴隶序号 对手（@群友，或你另一个奴隶的序号），例如 /决斗 1 @某人'
+  const usage = '用法：/决斗 我的奴隶序号 对手（@群友，或你另一个奴隶的序号）\n例如：/决斗 1 @群友 · 发 /我的奴隶 查看序号'
   let slaves: Player[] | undefined
   const resolve = async (t: TargetToken | undefined) => {
     if (!t) return undefined
@@ -34,22 +35,24 @@ export async function duel(game: Game, tokens: TargetToken[]): Promise<GameReply
   }
   const id1 = await resolve(tokens[0])
   const id2 = await resolve(tokens[1])
-  if (!id1 || !id2) return noTarget(game, usage)
-  if (id1 === id2) return '不能让同一个奴隶自己决斗'
-  if (id2 === game.userId) return '对手不能是你自己'
-  if (id2 === game.session.botId) return '不可以和我决斗捏~'
+  if (!id1 || !id2) return noTarget(game, `决斗 · 找不到参赛目标\n${usage}`)
+  if (id1 === id2) return `决斗 · 参战目标重复\n${usage}`
+  if (id2 === game.userId) return `决斗 · 不能和自己打\n${usage}`
+  if (id2 === game.session.botId) return `决斗 · 不能挑战机器人\n${usage}`
 
   return game.mutate([game.userId, id1, id2], (ps) => {
     const me = ps.get(game.userId)!
     const s1 = ps.get(id1)!
     const s2 = ps.get(id2)!
     const cfg = game.cfg
-    if (s1.master !== me.id) return { save: [], result: '你不是参战奴隶的主人' }
+    if (s1.master !== me.id) return { save: [], result: `决斗 · 只能派自己的奴隶参赛\n${usage}` }
     const since = game.now - (me.data.battleAt ?? 0)
     if (!game.ignoreCd && me.data.battleAt && since < cfg.arena_cooldown * 1000) {
-      return { save: [], result: `决斗冷却中，剩余时间：${hoursMinutes(cfg.arena_cooldown * 1000 - since)}` }
+      return { save: [], result: `决斗 · 冷却中\n${hms(cfg.arena_cooldown * 1000 - since)}后可再试` }
     }
-    if (me.currency < cfg.arena_entry_fee) return { save: [], result: `参加决斗需要${cfg.arena_entry_fee}金币，你的余额不足` }
+    if (me.currency < cfg.arena_entry_fee) {
+      return { save: [], result: `决斗 · 余额不足\n参赛费 ${amount(cfg.arena_entry_fee)} 金币 · 余额 ${amount(me.currency)}\n发 /打工 赚金币` }
+    }
 
     const process = battleProcess(nameOf(s1), nameOf(s2))
     const won = slave1Wins(s1, s2)
@@ -57,6 +60,7 @@ export async function duel(game: Game, tokens: TargetToken[]): Promise<GameReply
     const reward = won ? Math.floor(cfg.arena_entry_fee * cfg.arena_reward_rate) : 0
     const up = Math.floor(winner.value * cfg.arena_value_bonus)
     const down = Math.floor(loser.value * cfg.arena_value_loss)
+    const loserBefore = loser.value
     winner.value = round2(winner.value + up)
     loser.value = clampValue(loser.value - down, cfg)
     me.currency = round2(me.currency - cfg.arena_entry_fee + reward)
@@ -66,13 +70,21 @@ export async function duel(game: Game, tokens: TargetToken[]): Promise<GameReply
     else stats.losses++
     me.data.battle = stats
 
+    const net = reward - cfg.arena_entry_fee
+    const change = net > 0 ? `净赚 ${amount(net)} 金币` : net < 0 ? `净亏 ${amount(-net)} 金币` : '金币无增减'
+    const valueDelta = round2(loser.value - loserBefore)
+    const valueChange = valueDelta === 0 ? '未变' : `实际 ${valueDelta < 0 ? '−' : '+'}${amount(Math.abs(valueDelta))}`
+    const floorNote = loser.value > loserBefore - down ? '，触及下限' : ''
     const lines = [
+      won ? '决斗 · 获胜' : '决斗 · 落败',
+      `${change} · 余额 ${amount(me.currency)}`,
+      `${nameOf(winner)}身价 ${amount(winner.value)} 金币（+${amount(up)}）`,
+      `${nameOf(loser)}身价 ${amount(loserBefore)} → ${amount(loser.value)}（${valueChange}${floorNote}）`,
+      '',
+      `胜者：${nameOf(winner)} · 你的战绩 ${amount(stats.wins)} 胜 ${amount(stats.losses)} 负`,
+      `参赛费 ${amount(cfg.arena_entry_fee)} 金币 · 奖励 ${amount(reward)} 金币`,
+      '决斗过程：',
       ...process,
-      `决斗结束！${nameOf(winner)}获胜！`,
-      won ? `获得${reward}金币奖励` : `你的奴隶输了，${cfg.arena_entry_fee}金币参赛费打了水漂`,
-      `${nameOf(winner)}身价提升${up}，现在为${winner.value}金币`,
-      `${nameOf(loser)}身价下降${down}，现在为${loser.value}金币`,
-      `你的战绩: ${stats.wins}胜 ${stats.losses}负`,
     ]
     return { save: [me, s1, s2], tax: cfg.arena_entry_fee - reward, result: lines.join('\n') }
   })
