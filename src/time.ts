@@ -73,3 +73,8 @@ export function minutesSeconds(ms: number): string {
   const s = Math.max(0, Math.ceil(ms / 1000))
   return `${Math.floor(s / 60)}分${s % 60}秒`
 }
+
+/** 冷却时长怎么说：能整除才说小时、分钟，不然说秒（打工的「每 X 一次」、帮助里的「冷却 X」） */
+export function everyText(sec: number): string {
+  return sec % 3600 === 0 ? `${sec / 3600}小时` : sec % 60 === 0 ? `${sec / 60}分钟` : `${sec}秒`
+}

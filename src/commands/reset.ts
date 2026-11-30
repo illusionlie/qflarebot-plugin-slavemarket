@@ -77,7 +77,8 @@ export async function resetButton(input: ButtonInput<Config>): Promise<OutgoingM
   return Array.isArray(out) ? out : out === undefined ? [] : [out]
 }
 
-export function resetHelp(): string {
+/** 每周重置帮助。奖池进项跟着配置说：轮盘的抽成配成 0 就不列它 */
+export function resetHelp(cfg: Config): string {
   return [
     '📖 奴隶市场每周重置帮助',
     '━━━━━━━━━━━━━━━━━━━━',
@@ -108,7 +109,7 @@ export function resetHelp(): string {
     '• 可随时查看上周排行榜回顾',
     '',
     '🎁 群奖池:',
-    '• 购买手续费、赎身溢价、转账手续费、抢劫失败的罚金、决斗参赛费里没作为奖励发回的部分都进群奖池',
+    `• 购买手续费、赎身溢价、转账手续费、抢劫失败的罚金、${cfg.roulette_tax_rate > 0 ? '轮盘赢钱的抽成、' : ''}决斗参赛费里没作为奖励发回的部分都进群奖池`,
     '• 每周换期时按身价榜前三 50% / 30% / 20% 发放（面板可调）',
     '• 关掉每周重置时，奖池只在 /手动奴隶重置 时结算',
     '',

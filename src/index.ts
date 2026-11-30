@@ -1,6 +1,6 @@
 import { definePlugin } from '@qqbot/sdk'
 import { currentRanking, lastWeekBoard } from './boards.js'
-import { arenaDuel, bank, help, ranked, reset, rob, trade, training, work } from './commands/index.js'
+import { arenaDuel, bank, help, ranked, reset, rob, roulette, trade, training, work } from './commands/index.js'
 import { type Config, configSchema, defaultConfig } from './config.js'
 import { play } from './game.js'
 import { initSchema, prune, removeMember } from './store.js'
@@ -11,7 +11,7 @@ export default definePlugin<Config>({
   // 没用到契约 2 的 ctx.db.batch()（奖池入账和玩家写回分两条语句），写 1 让 0.4 以前的机器人也能装（不写就是构建时 SDK 的版本）
   apiVersion: 1,
   displayName: '奴隶市场',
-  description: '群聊文字游戏：打工赚钱涨身价、买卖群友当奴隶、训练、决斗、排位赛、银行利息与防盗、群奖池、贫困线，每周自动重置',
+  description: '群聊文字游戏：打工赚钱涨身价、买卖群友当奴隶、训练、决斗、排位赛、银行利息与防盗、群奖池、贫困线、轮盘，每周自动重置',
   permissions: ['db'],
   // 打工报告、排行榜、市场、帮助等出图；t2i 没装、停用或渲染失败时改发文字，所以是可选依赖。
   // 写成必需的话，t2i 一停用这里所有命令都会报错。老版本机器人把 optional 当成必需，t2i 是内置的，不受影响
@@ -75,6 +75,13 @@ export default definePlugin<Config>({
     },
     转账: { usage: '/转账 金额 @群友', description: '给群友转金币，收手续费', handler: play((g, { args }) => bank.transfer(g, args)) },
 
+    轮盘: {
+      aliases: ['轮盘赌', 'roulette'],
+      usage: '/轮盘 · /轮盘 金额 · /轮盘 金额 红',
+      description: '押红黑绿的轮盘，可点按键',
+      handler: play((g, { args }) => roulette.roulette(g, args)),
+    },
+
     训练: {
       usage: '/训练 序号 或 /训练 @群友',
       description: '训练奴隶提升身价',
@@ -104,7 +111,7 @@ export default definePlugin<Config>({
       description: '清空本群的游戏数据',
       handler: play((g, { args }) => reset.manualResetCommand(g, args)),
     },
-    奴隶重置帮助: { description: '每周重置的说明', handler: play(() => reset.resetHelp()) },
+    奴隶重置帮助: { description: '每周重置的说明', handler: play((g) => reset.resetHelp(g.cfg)) },
     奴隶帮助: {
       aliases: ['奴隶菜单', 'nl帮助', 'nl菜单', '群友帮助', '群友菜单'],
       description: '奴隶市场的规则说明和全部指令',
@@ -114,6 +121,7 @@ export default definePlugin<Config>({
 
   buttons: {
     slave_reset: (input) => reset.resetButton(input),
+    ...roulette.buttons,
   },
 
   events: {

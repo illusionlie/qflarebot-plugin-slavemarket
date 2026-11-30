@@ -90,6 +90,16 @@ export interface Config {
   transfer_fee_rate: number
   transfer_min_amount: number
 
+  roulette_cooldown: number
+  roulette_min_bet: number
+  roulette_max_bet: number
+  /** 押中红 / 黑的返还倍数（含本金） */
+  roulette_red_black_payout: number
+  /** 押中绿（开出 0）的返还倍数（含本金） */
+  roulette_green_payout: number
+  /** 赢的钱（返还 − 注）里抽多少进群奖池 */
+  roulette_tax_rate: number
+
   weekly_reset_enabled: boolean
   reset_day: number
   reset_hour: number
@@ -210,6 +220,13 @@ export const configSchema = {
 
     transfer_fee_rate: rate('转账手续费率（0-1）', 0.1),
     transfer_min_amount: int('最低转账金额', 100, { minimum: 0 }),
+
+    roulette_cooldown: seconds('轮盘冷却', 60),
+    roulette_min_bet: int('轮盘最低下注', 100, { minimum: 1 }),
+    roulette_max_bet: int('轮盘最高下注', 5000, { minimum: 1 }),
+    roulette_red_black_payout: num('押红/黑押中时的返还倍数（含本金）', 2, { minimum: 1 }),
+    roulette_green_payout: num('押绿押中时的返还倍数（含本金）', 36, { minimum: 1 }),
+    roulette_tax_rate: rate('赢钱抽成进群奖池的比例（0-1）', 0.05),
 
     weekly_reset_enabled: {
       type: 'boolean',

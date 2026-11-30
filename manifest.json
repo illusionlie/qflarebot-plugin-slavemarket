@@ -1,6 +1,6 @@
 {
   "name": "slavemarket",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "apiVersion": 1,
   "permissions": [
     "db"
@@ -86,6 +86,15 @@
       "description": "给群友转金币，收手续费"
     },
     {
+      "name": "轮盘",
+      "aliases": [
+        "轮盘赌",
+        "roulette"
+      ],
+      "usage": "/轮盘 · /轮盘 金额 · /轮盘 金额 红",
+      "description": "押红黑绿的轮盘，可点按键"
+    },
+    {
       "name": "训练",
       "usage": "/训练 序号 或 /训练 @群友",
       "description": "训练奴隶提升身价"
@@ -157,6 +166,33 @@
   "buttons": [
     {
       "id": "slave_reset"
+    },
+    {
+      "id": "roulette"
+    },
+    {
+      "id": "roulette_2"
+    },
+    {
+      "id": "roulette_3"
+    },
+    {
+      "id": "roulette_4"
+    },
+    {
+      "id": "roulette_5"
+    },
+    {
+      "id": "roulette_6"
+    },
+    {
+      "id": "roulette_7"
+    },
+    {
+      "id": "roulette_8"
+    },
+    {
+      "id": "roulette_9"
     }
   ],
   "cron": [
@@ -170,7 +206,7 @@
   "services": [],
   "durableObjects": [],
   "displayName": "奴隶市场",
-  "description": "群聊文字游戏：打工赚钱涨身价、买卖群友当奴隶、训练、决斗、排位赛、银行利息与防盗、群奖池、贫困线，每周自动重置",
+  "description": "群聊文字游戏：打工赚钱涨身价、买卖群友当奴隶、训练、决斗、排位赛、银行利息与防盗、群奖池、贫困线、轮盘，每周自动重置",
   "configSchema": {
     "type": "object",
     "properties": {
@@ -551,6 +587,43 @@
         "default": 100,
         "minimum": 0
       },
+      "roulette_cooldown": {
+        "type": "integer",
+        "title": "轮盘冷却（秒）",
+        "default": 60,
+        "minimum": 0
+      },
+      "roulette_min_bet": {
+        "type": "integer",
+        "title": "轮盘最低下注",
+        "default": 100,
+        "minimum": 1
+      },
+      "roulette_max_bet": {
+        "type": "integer",
+        "title": "轮盘最高下注",
+        "default": 5000,
+        "minimum": 1
+      },
+      "roulette_red_black_payout": {
+        "type": "number",
+        "title": "押红/黑押中时的返还倍数（含本金）",
+        "default": 2,
+        "minimum": 1
+      },
+      "roulette_green_payout": {
+        "type": "number",
+        "title": "押绿押中时的返还倍数（含本金）",
+        "default": 36,
+        "minimum": 1
+      },
+      "roulette_tax_rate": {
+        "type": "number",
+        "title": "赢钱抽成进群奖池的比例（0-1）",
+        "default": 0.05,
+        "minimum": 0,
+        "maximum": 1
+      },
       "weekly_reset_enabled": {
         "type": "boolean",
         "title": "每周重置",
@@ -719,6 +792,12 @@
     "ranking_tier_bonus_diamond": 3,
     "transfer_fee_rate": 0.1,
     "transfer_min_amount": 100,
+    "roulette_cooldown": 60,
+    "roulette_min_bet": 100,
+    "roulette_max_bet": 5000,
+    "roulette_red_black_payout": 2,
+    "roulette_green_payout": 36,
+    "roulette_tax_rate": 0.05,
     "weekly_reset_enabled": true,
     "reset_day": 1,
     "reset_hour": 0,

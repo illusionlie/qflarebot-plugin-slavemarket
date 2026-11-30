@@ -1,11 +1,11 @@
 import type { CommandInput, OutgoingMessage, PluginContext, ScopedDB, Session } from '@qqbot/sdk'
 import type { Config } from './config.js'
 import { type Player, nameOf, touchBank } from './model.js'
-import { type GroupState, addFund, loadPlayers, loadPoor, loadSeason, loadSlaves, savePlayers } from './store.js'
+import { type GroupState, addFund, isCurrentSeason, loadPlayers, loadPoor, loadSeason, loadSlaves, savePlayers } from './store.js'
 import { type Mentioned, mentionDiagnostics, mentionedUsers } from './targets.js'
 import { recapText } from './boards.js'
 
-/** 一条命令的上下文：本群第几期、谁发的、@ 了谁 */
+/** 一条命令（或一次按键回调）的上下文：本群第几期、谁发的、@ 了谁 */
 export interface Game {
   session: Session
   ctx: PluginContext<Config>
@@ -39,11 +39,14 @@ export interface Mutation<T> {
   result: T
   /** 这次操作进群奖池的钱（手续费、罚金……）。写回成功后才入池 */
   tax?: number
+  /** 玩家行已落库但奖池入账失败时的可选回复 */
+  taxFailureResult?: T
 }
 
 export type GameReply = OutgoingMessage | OutgoingMessage[] | undefined
 
 class Conflict extends Error {}
+class SeasonChanged extends Error {}
 
 /** 需要目标却一个都没找到：回复用法，并把平台推来的 mentions 结构写进日志，@ 了还识别不了时好查 */
 export function noTarget(game: Game, reply: string): string {
@@ -54,8 +57,7 @@ export function noTarget(game: Game, reply: string): string {
 const ATTEMPTS = 3
 const NO_POOR: Set<string> = new Set()
 
-function createGame(input: CommandInput<Config>, group: GroupState, now: number): Game {
-  const { session, ctx } = input
+function createGame(session: Session, ctx: PluginContext<Config>, group: GroupState, now: number): Game {
   const groupId = session.targetId
   const mentions = mentionedUsers(session)
   const names = new Map<string, string>()
@@ -90,11 +92,14 @@ function createGame(input: CommandInput<Config>, group: GroupState, now: number)
     async mutate(ids, fn) {
       for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
         const players = await game.load(ids)
-        const { save, result, tax } = await fn(players)
+        const { save, result, tax, taxFailureResult } = await fn(players)
         if (!save.length) return result
         // 余额每次变动都要走这里，所以写回前把上一段的利息结掉、按新余额重新快照计息基数
         for (const p of save) touchBank(p, ctx.config, now)
-        if (!(await savePlayers(ctx.db, groupId, group, save, now))) continue
+        if (!(await savePlayers(ctx.db, groupId, group, save, now))) {
+          if (!(await isCurrentSeason(ctx.db, groupId, group.season))) throw new SeasonChanged()
+          continue
+        }
         // 有意放在写回之后：这一步失败只是少记一笔税，玩家的钱已经按新数写好了。
         // 所以不能把错抛给用户——转账没有冷却，他看到报错重发一次就是真转了两笔
         if (tax && tax > 0) {
@@ -102,6 +107,7 @@ function createGame(input: CommandInput<Config>, group: GroupState, now: number)
             await addFund(ctx.db, groupId, tax)
           } catch (err) {
             ctx.logger.warn('奴隶市场奖池入账失败，玩家数据已保存', { tax, error: err instanceof Error ? err.message : String(err) })
+            return taxFailureResult ?? result
           }
         }
         return result
@@ -155,31 +161,40 @@ async function enforcePoverty(game: Game, out: OutgoingMessage[]): Promise<void>
 }
 
 /**
- * 命令外壳：只能在群里玩；先确认本群第几期（到点了就换期，把上期回顾放在回复最前面），
- * 再落实贫困线的连带效果，最后跑命令本身
+ * 游戏外壳，命令（play）和按键回调（commands/roulette.ts）共用：只能在群里玩；先确认本群第几期
+ * （到点了就换期，把上期回顾放在回复最前面），再落实贫困线的连带效果，最后跑处理器本身。
+ * 换期、贫困线、出错的提示只写在这一处，两个入口不会走样
  */
-export function play(handler: (game: Game, input: CommandInput<Config>) => Promise<GameReply> | GameReply) {
-  return async (input: CommandInput<Config>): Promise<OutgoingMessage[]> => {
-    const { session, ctx } = input
-    if (session.scene !== 'group') return ['该游戏只能在群内使用']
-    const out: OutgoingMessage[] = []
-    try {
-      const now = Date.now()
-      const { state, advanced } = await loadSeason(ctx.db, session.targetId, now, ctx.config)
-      if (advanced) out.push(recapText(advanced))
-      const game = createGame(input, state, now)
-      await enforcePoverty(game, out)
-      const reply = await handler(game, input)
-      if (Array.isArray(reply)) out.push(...reply)
-      else if (reply !== undefined) out.push(reply)
-    } catch (err) {
-      if (err instanceof Conflict) {
-        out.push('刚才有人同时改了相关数据，请再试一次')
-      } else {
-        ctx.logger.error('奴隶市场处理命令出错', { error: err instanceof Error ? err.stack ?? err.message : String(err) })
-        out.push('处理请求时出错，请稍后再试。')
-      }
+export async function runGame(
+  session: Session,
+  ctx: PluginContext<Config>,
+  handler: (game: Game) => Promise<GameReply> | GameReply,
+): Promise<OutgoingMessage[]> {
+  if (session.scene !== 'group') return ['该游戏只能在群内使用']
+  const out: OutgoingMessage[] = []
+  try {
+    const now = Date.now()
+    const { state, advanced } = await loadSeason(ctx.db, session.targetId, now, ctx.config)
+    if (advanced) out.push(recapText(advanced))
+    const game = createGame(session, ctx, state, now)
+    await enforcePoverty(game, out)
+    const reply = await handler(game)
+    if (Array.isArray(reply)) out.push(...reply)
+    else if (reply !== undefined) out.push(reply)
+  } catch (err) {
+    if (err instanceof SeasonChanged) {
+      out.push('本群刚刚换期，本次操作已中止，请重新发指令')
+    } else if (err instanceof Conflict) {
+      out.push('刚才有人同时改了相关数据，请再试一次')
+    } else {
+      ctx.logger.error('奴隶市场处理命令出错', { error: err instanceof Error ? err.stack ?? err.message : String(err) })
+      out.push('处理请求时出错，请稍后再试。')
     }
-    return out
   }
+  return out
+}
+
+/** 命令处理器：走游戏外壳，命令的参数一起交给处理器 */
+export function play(handler: (game: Game, input: CommandInput<Config>) => Promise<GameReply> | GameReply) {
+  return (input: CommandInput<Config>): Promise<OutgoingMessage[]> => runGame(input.session, input.ctx, (game) => handler(game, input))
 }

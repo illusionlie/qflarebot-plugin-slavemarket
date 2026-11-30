@@ -379,7 +379,7 @@ export async function loadPlayers(db: ScopedDB, groupId: string, ids: string[], 
 
 /** 本群所有人（市场、排行榜、抢劫随机目标）：旧一期的行照样按刚重置过算 */
 export async function loadGroupPlayers(db: ScopedDB, groupId: string, season: number, cfg: Config): Promise<Player[]> {
-  const rows = await db.all<PlayerRow>(`SELECT ${PLAYER_COLUMNS} FROM {players} WHERE group_id = ?;`, groupId)
+  const rows = await db.all<PlayerRow>(`SELECT ${PLAYER_COLUMNS} FROM {players} WHERE group_id = ? AND season > 0;`, groupId)
   return rows.map((r) => toPlayer(r, r.user_id, season, cfg))
 }
 
@@ -396,12 +396,17 @@ export async function loadSlaves(db: ScopedDB, groupId: string, masterId: string
     .sort((a, b) => (a.data.boughtAt ?? 0) - (b.data.boughtAt ?? 0) || a.id.localeCompare(b.id))
 }
 
+/** 冲突时确认是否换期；期号不对就不能用原来的玩家视图重试。 */
+export async function isCurrentSeason(db: ScopedDB, groupId: string, season: number): Promise<boolean> {
+  return (await db.first<{ season: number }>('SELECT season FROM {groups} WHERE group_id = ?;', groupId))?.season === season
+}
+
 /** 每条语句最多几个人：3 个公共参数 + 每人 8 个，D1 绑定参数上限 100 */
 const PER_STATEMENT = 12
 
 /**
- * 把改过的人写回去。一条语句写一批，带版本号校验：读完之后这批里任何一行被别人改过（或者本来没有、
- * 别人先插进来了），整条一行都不写，返回 false 由调用方重读重算。没有的行直接插入（UPSERT），不单独建。
+ * 把改过的人写回去。一条语句写一批，校验群期号和玩家版本：群已换期，或读完之后这批里有一行被别人改过
+ * （包括本来没有的行被先插入），整条一行都不写。没有的行直接插入（UPSERT），不单独建。
  * 超过 PER_STATEMENT 人时分几条，各条之间不是原子的
  */
 export async function savePlayers(db: ScopedDB, groupId: string, group: GroupState, players: Player[], now: number): Promise<boolean> {
@@ -412,7 +417,7 @@ export async function savePlayers(db: ScopedDB, groupId: string, group: GroupSta
     const chunk = players.slice(i, i + PER_STATEMENT)
     const params: unknown[] = [groupId, group.season, activeWeek]
     const rows: string[] = []
-    const guards: string[] = []
+    const guards = ['EXISTS (SELECT 1 FROM {groups} WHERE group_id = ?1 AND season = ?2)']
     for (const p of chunk) {
       const base = params.length
       params.push(p.id, p.ver + 1, p.nickname, p.currency, p.value, p.master, JSON.stringify(compact(p.data)), p.ver)
@@ -441,10 +446,20 @@ function compact(data: PlayerData): PlayerData {
   return Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined)) as PlayerData
 }
 
-/** 退群：放掉他的奴隶、删掉他那一行 */
-export async function removeMember(db: ScopedDB, groupId: string, userId: string): Promise<void> {
+/** 退群：释放奴隶、清空存档，只在已结算的轮盘菜单还有效时暂留防重记录。 */
+export async function removeMember(db: ScopedDB, groupId: string, userId: string, now = Date.now()): Promise<void> {
   await db.run("UPDATE {players} SET master = '', ver = ver + 1 WHERE group_id = ? AND master = ?;", groupId, userId)
-  await db.run('DELETE FROM {players} WHERE group_id = ? AND user_id = ?;', groupId, userId)
+  // 第 0 期不参与榜单和市场。重入后按新玩家读，只有轮盘的防重水位保留。
+  const round = "json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.rouletteRound')"
+  const liveRound = `typeof(${round}) = 'integer' AND ${round} >= ?`
+  const deleted = await db.run(`DELETE FROM {players} WHERE group_id = ? AND user_id = ? AND NOT (${liveRound});`, groupId, userId, now)
+  if (deleted.changes) return
+  await db.run(
+    `UPDATE {players} SET season = 0, active_week = ?, ver = ver + 1, nickname = '', currency = 0, value = 0, master = '',
+       data = json_object('rouletteRound', ${round})
+     WHERE group_id = ? AND user_id = ? AND ${liveRound};`,
+    weekIndex(now, CALENDAR_WEEK), groupId, userId, now,
+  )
 }
 
 /**

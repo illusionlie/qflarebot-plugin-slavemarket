@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultConfig } from '../src/config.js'
 import { type Bank, type PlayerRow, randInt, settleInterest, toPlayer } from '../src/model.js'
+import { colorOf, parseBet, parseRound, presetBets } from '../src/commands/roulette.js'
 import { marketOrder } from '../src/commands/trade.js'
 import {
   type Board,
@@ -90,6 +91,46 @@ describe('model 的纯函数', () => {
     expect(randInt(9, 5)).toBe(5)
     random.mockReturnValue(0.999999)
     expect(randInt(5, 9)).toBe(9)
+  })
+})
+
+describe('轮盘的纯函数', () => {
+  const wheel = Array.from({ length: 37 }, (_, n) => n)
+
+  it('colorOf：0 是绿，18 个红号，其余 18 个是黑；37 个号每个都有颜色', () => {
+    expect(colorOf(0)).toBe('g')
+    expect(wheel.filter((n) => colorOf(n) === 'r')).toEqual([1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36])
+    const black = wheel.filter((n) => colorOf(n) === 'b')
+    expect(black).toEqual([2, 4, 6, 8, 10, 11, 13, 15, 17, 20, 22, 24, 26, 28, 29, 31, 33, 35])
+    expect(wheel.filter((n) => colorOf(n) === 'g')).toEqual([0])
+  })
+
+  it('presetBets：最低下注的 1 / 5 / 10 倍，去掉超过最高下注的；最高比最低还小就一个不剩', () => {
+    expect(presetBets(cfg)).toEqual([100, 500, 1000])
+    expect(presetBets({ ...cfg, roulette_max_bet: 1000 })).toEqual([100, 500, 1000])
+    expect(presetBets({ ...cfg, roulette_max_bet: 300 })).toEqual([100])
+    expect(presetBets({ ...cfg, roulette_max_bet: 100 })).toEqual([100])
+    expect(presetBets({ ...cfg, roulette_max_bet: 99 })).toEqual([])
+    expect(presetBets({ ...cfg, roulette_min_bet: 50, roulette_max_bet: 5000 })).toEqual([50, 250, 500])
+  })
+
+  it('parseBet：金额和颜色先后随意，颜色认中英文、不分大小写；别的都不认', () => {
+    expect(parseBet(['500'])).toEqual({ amount: 500 })
+    expect(parseBet(['500', '红'])).toEqual({ amount: 500, color: 'r' })
+    expect(parseBet(['red', '500'])).toEqual({ amount: 500, color: 'r' })
+    expect(parseBet(['500', 'BLACK'])).toEqual({ amount: 500, color: 'b' })
+    expect(parseBet(['Green', '500'])).toEqual({ amount: 500, color: 'g' })
+    for (const bad of [[], ['红'], ['500', '紫'], ['0', '红'], ['-5'], ['5.5'], ['500', '600'], ['红', '黑', '500'], ['abc']]) {
+      expect(parseBet(bad), bad.join(' ') || '(空)').toBeUndefined()
+    }
+  })
+
+  it('parseRound：颜色码:金额:过期时刻:发起人:群，缺一段、多一段、哪一段不对都不认', () => {
+    expect(parseRound('r:500:1760000000000:oABC:group')).toEqual({ color: 'r', bet: 500, expireAt: 1760000000000, owner: 'oABC', groupId: 'group' })
+    expect(parseRound('g:100:1:x:g')).toEqual({ color: 'g', bet: 100, expireAt: 1, owner: 'x', groupId: 'g' })
+    for (const bad of ['', 'r', 'r:500:1:a', 'r:500:1:a:b:c', 'x:500:1:a:b', 'r:0:1:a:b', 'r:500:abc:a:b', 'r:500:0:a:b', 'r:500:1::b', 'r:500:1:a:', 'r:5.5:1:a:b']) {
+      expect(parseRound(bad), JSON.stringify(bad)).toBeUndefined()
+    }
   })
 })
 

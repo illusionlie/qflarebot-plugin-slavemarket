@@ -3,7 +3,7 @@ import type { Config } from '../config.js'
 import { type Game, type GameReply } from '../game.js'
 import { type Player, clampValue, nameOf, randInt, round2, sample } from '../model.js'
 import { type WorkLine, renderImage, workHtml } from '../render.js'
-import { hms } from '../time.js'
+import { everyText, hms } from '../time.js'
 import { mySlaves } from './trade.js'
 
 type WorkResult =
@@ -21,11 +21,6 @@ function valuePart(value: number, cfg: Config): number {
 /** 打一次工涨多少身价：身价的 work_value_gain_rate，至少 work_value_min_gain */
 function gain(p: Player, cfg: Config): number {
   return round2(Math.max(cfg.work_value_min_gain, Math.floor(p.value * cfg.work_value_gain_rate)))
-}
-
-/** 冷却提示里的「每 X 一次」：能整除才说小时、分钟，不然说秒 */
-function everyText(sec: number): string {
-  return sec % 3600 === 0 ? `${sec / 3600}小时` : sec % 60 === 0 ? `${sec / 60}分钟` : `${sec}秒`
 }
 
 /** 打工（上游 work.js）：没奴隶自己打工，有奴隶派奴隶去。每次打工都涨身价，这是身价的主要来源 */

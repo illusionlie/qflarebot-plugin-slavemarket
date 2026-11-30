@@ -1,10 +1,10 @@
 import { createMockContext, createMockSession, runButton, runCommand, type MockSession, type MockSessionOptions } from '@qqbot/sdk/testing'
-import { deliverReply, normalizePlugin, type OutgoingMessage } from '@qqbot/sdk'
+import { deliverReply, normalizePlugin, type Button, type KeyboardContent, type OutgoingMessage, type PluginContext, type Scene } from '@qqbot/sdk'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import plugin from '../src/index.js'
 import { type Config, defaultConfig } from '../src/config.js'
 import type { Bank } from '../src/model.js'
-import { type FundPrize, addFund, fundAmount, initSchema, loadPlayers, loadSeason } from '../src/store.js'
+import { type FundPrize, addFund, fundAmount, initSchema, loadPlayers, loadSeason, manualReset, removeMember } from '../src/store.js'
 import { createSqliteDB, type TestDB } from './sqlite.js'
 
 const G = 'GROUP1'
@@ -69,11 +69,32 @@ async function cmdWithLogger(command: string, args = '', who: Who = { id: 'alice
   const warn = vi.fn()
   // 类型上 logger 是只读的，运行时就是个普通对象
   Object.assign(ctx, { logger: { ...ctx.logger, warn } })
+  await invoke(command, args, session, ctx)
+  return { session, warn }
+}
+
+/**
+ * 机器人发不出带按键的消息（没有 markdown 权限）。替身的 reply 默认总是发得出去，也没有开关，
+ * 只能换成：带键盘的那一次失败，其余照常
+ */
+async function cmdNoKeyboard(command: string, args = '', who: Who = { id: 'alice', name: '爱丽丝' }) {
+  const session = createMockSession(sessionOf(command, args, who))
+  const reply = session.reply.bind(session)
+  vi.spyOn(session, 'reply').mockImplementation((message) =>
+    typeof message !== 'string' && message.keyboard
+      ? Promise.resolve({ ok: false, status: 0, error: '没有 markdown 权限', raw: null })
+      : reply(message),
+  )
+  await invoke(command, args, session, createMockContext(plugin, { db, config, services }))
+  return session
+}
+
+/** 像框架一样直接调命令处理器，并把它返回的回复投递出去 */
+async function invoke(command: string, args: string, session: MockSession, ctx: PluginContext<Config>) {
   const rule = normalizePlugin(plugin).commands.find((c) => c.name === command)!
   const trimmed = args.trim()
   const out = await rule.handler({ session, ctx, command, args: trimmed ? trimmed.split(/\s+/) : [], argText: trimmed })
   await deliverReply(session, out)
-  return { session, warn }
 }
 
 function text(s: MockSession): string {
@@ -177,6 +198,29 @@ function seeded(seed: number): () => number {
 function confirmData(s: MockSession): string {
   const msg = s.replies[0] as { keyboard: { content: { rows: Array<{ buttons: Array<{ action: { data: string } }> }> } } }
   return msg.keyboard.content.rows[0]!.buttons[0]!.action.data
+}
+
+/** 回复里那条带键盘的消息：键盘上方的文字 + 按行列排好的按键 */
+function keyboardReply(s: MockSession): { content: string; buttons: Button[][] } {
+  const msg = s.replies.find((r) => typeof r !== 'string' && r.keyboard) as { markdown: { content: string }; keyboard: { content: KeyboardContent } }
+  expect(msg, '没有带键盘的回复').toBeDefined()
+  return { content: msg.markdown.content, buttons: msg.keyboard.content.rows.map((r) => r.buttons) }
+}
+
+/** 让 randInt(0, 36) 开出 `n`：它取 floor(random × 37)，给 (n + 0.5) ÷ 37 最稳 */
+const land = (n: number) => vi.spyOn(Math, 'random').mockReturnValue((n + 0.5) / 37)
+
+/** 点一下轮盘的按键，顺便数写了几行 */
+async function press(
+  data: string,
+  { id: userId, targetId = G, scene, buttonId = 'roulette' }: { id: string; scene?: Scene; targetId?: string; buttonId?: string } = { id: 'alice' },
+) {
+  const before = db.rowsWritten
+  const r = await runButton(plugin, buttonId, data, {
+    session: { targetId, userId, scene },
+    ctx: { db, config, services },
+  })
+  return { ...r, rows: db.rowsWritten - before }
 }
 
 describe('基本流程', () => {
@@ -857,43 +901,68 @@ describe('抢劫', () => {
     expect(text(s)).toContain('抢到了12金币') // 300 × 20% × (1 − 80%)
   })
 
-  it('失败又拿不出罚款：罚金凑不满 1 金币就算没钱，改扣身价，不动对方也不进奖池', async () => {
+  it('失败罚金不足 1 金币时改扣身价，不动对方也不进奖池', async () => {
     await give('alice', 0, '爱丽丝')
     await give('bob', 300, '鲍勃')
     const before = raw('bob')
     vi.spyOn(Math, 'random').mockReturnValue(0.99)
     const [s, rows] = await run('抢劫', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
-    expect(text(s)).toBe('抢劫失败！你一分钱都拿不出来，只能拿身价抵：下降5，现在为95金币')
+    expect(text(s)).toBe('抢劫失败！本次罚金不足 1 金币，只能拿身价抵：下降5，现在为95金币')
     expect((await player('alice')).currency).toBe(0)
     expect((await player('alice')).value).toBe(95)
     expect(raw('bob')).toEqual(before)
     expect(await fund()).toBe(0)
     expect(rows).toBe(1)
 
-    // 冷却过后手里只有几毛钱：罚金凑不满 1 块，照样按没钱算
+    // 余额有 5 金币，但按 10% 算出的罚金只有 0.5 金币
     await give('alice', 5)
     vi.setSystemTime(WED + 10 * 60 * 1000)
     const again = await run('抢劫', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
-    expect(text(again[0])).toBe('抢劫失败！你一分钱都拿不出来，只能拿身价抵：下降4，现在为91金币')
+    expect(text(again[0])).toBe('抢劫失败！本次罚金不足 1 金币，只能拿身价抵：下降4，现在为91金币')
     expect((await player('alice')).currency).toBe(5)
     expect(await fund()).toBe(0)
   })
 
-  it('掉不动身价时文案里不提；两个比例配成 0 就不掉', async () => {
+  it.each([
+    { min_value: 99, value: 99.2, after: 99, loss: '下降0.2，现在为99金币' },
+    { min_value: 100, value: 100, after: 100, loss: '' },
+    { min_value: 101, value: 100, after: 100, loss: '' },
+  ])('身价 $value、下限 $min_value：成功和失败都按实扣报告，不会加价', async ({ min_value, value, after, loss }) => {
+    config = { ...defaultConfig, min_value }
+    if (value !== config.reset_base_value) {
+      await give('alice', 0, '爱丽丝', { value })
+      await give('carol', 0, '卡罗尔', { value })
+    }
+    await give('bob', 300, '鲍勃')
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0)
+    const success = await cmd('抢劫', '', { id: 'alice', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(success)).toBe(`抢劫成功！你从鲍勃那里抢到了54金币${loss ? `\n下手时被人认了出来，你的身价${loss}` : ''}`)
+    expect((await player('alice')).value).toBe(after)
+
+    random.mockReturnValue(0.99)
+    const failure = await cmd('抢劫', '', { id: 'carol', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(failure)).toBe(`抢劫失败！本次罚金不足 1 金币，${loss ? `只能拿身价抵：${loss}` : '身价不变'}`)
+    expect((await player('carol')).value).toBe(after)
+  })
+
+  it('成功但掉不动身价时不提身价；两个扣减比例配成 0 都不扣', async () => {
     await give('alice', 0, '爱丽丝', { value: 11 })
     await give('bob', 300, '鲍勃')
-    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0)
     const s = await run('抢劫', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
     // floor(11 × 5%) = 0：掉不动
     expect(text(s[0])).toBe('抢劫成功！你从鲍勃那里抢到了54金币')
     expect((await player('alice')).value).toBe(11)
 
     config = { ...defaultConfig, rob_success_value_loss: 0, rob_fail_value_loss: 0 }
-    await give('carol', 0, '卡罗尔')
-    vi.spyOn(Math, 'random').mockReturnValue(0.99)
-    const off = await run('抢劫', '', { id: 'carol', name: '卡罗尔', at: [{ id: 'bob', name: '鲍勃' }] })
-    expect(text(off[0])).toBe('抢劫失败！你一分钱都拿不出来，拿不出罚款，也没什么可扣的')
+    const success = await cmd('抢劫', '', { id: 'carol', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(success)).not.toContain('身价')
     expect((await player('carol')).value).toBe(100)
+
+    random.mockReturnValue(0.99)
+    const failure = await cmd('抢劫', '', { id: 'dave', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(failure)).toBe('抢劫失败！本次罚金不足 1 金币，身价不变')
+    expect((await player('dave')).value).toBe(100)
   })
 })
 
@@ -1208,6 +1277,465 @@ describe('每周重置', () => {
   })
 })
 
+const EXPIRE = WED + 60 * 1000
+
+describe('轮盘', () => {
+  it('打字直开：押红开出红，返还含本金，赢的钱抽成进群奖池', async () => {
+    await give('alice', 1000)
+    land(16)
+    const [s, rows] = await run('轮盘', '500 红')
+    expect(text(s)).toBe('🎲 开出 16 · 🔴红\n🎉 你押🔴红，押中了！净赚475金币（25金币进群奖池）\n现在有1475金币')
+    expect((await player('alice')).currency).toBe(1000 - 500 + 1000 - 25)
+    expect(await fund()).toBe(25)
+    expect(rows).toBe(2) // 玩家行、奖池
+  })
+
+  it('奖池入账失败时说明抽成没有入池，但玩家余额仍正确结算', async () => {
+    await give('alice', 1000)
+    const realRun = db.run.bind(db)
+    db.run = async (sql, ...params) => {
+      if (sql.includes('INSERT INTO {pools}')) throw new Error('奖池暂不可用')
+      return realRun(sql, ...params)
+    }
+    land(16)
+    const { session, warn } = await cmdWithLogger('轮盘', '500 红')
+    expect(text(session)).toContain('净赚475金币（已扣25金币抽成，奖池入账失败）')
+    expect(warn).toHaveBeenCalledOnce()
+    expect((await player('alice')).currency).toBe(1475)
+    expect(await fund()).toBe(0)
+  })
+
+  it('返还超出可安全结算的范围时拒绝下注', async () => {
+    config = { ...defaultConfig, roulette_green_payout: Number.MAX_SAFE_INTEGER }
+    await give('alice', 1000)
+    const [s, rows] = await run('轮盘', '500 绿')
+    expect(text(s)).toContain('赔率或抽成配置不合规')
+    expect(rows).toBe(0)
+    expect((await player('alice')).currency).toBe(1000)
+  })
+
+  it('押红开出绿（0）或黑：输，注没了，不进奖池', async () => {
+    await give('alice', 1000)
+    land(0)
+    const [zero, rows] = await run('轮盘', '500 红')
+    expect(text(zero)).toBe('🎲 开出 0 · 🟢绿\n😢 你押🔴红，没押中，500金币没了\n现在有500金币')
+    expect(rows).toBe(1) // 只写玩家行：扣钱、记冷却
+
+    vi.setSystemTime(WED + 60 * 1000) // 冷却刚好过去
+    land(2)
+    const [black, more] = await run('轮盘', '500 红')
+    expect(text(black)).toBe('🎲 开出 2 · ⚫黑\n😢 你押🔴红，没押中，500金币没了\n现在有0金币')
+    expect(more).toBe(1)
+    expect(await fund()).toBe(0)
+  })
+
+  it('押绿开出 0：返 36 倍（含本金），税前赚 35 倍，抽成照扣', async () => {
+    await give('alice', 1000)
+    land(0)
+    const [s, rows] = await run('轮盘', '100 绿')
+    expect(text(s)).toBe('🎲 开出 0 · 🟢绿\n🎉 你押🟢绿，押中了！净赚3325金币（175金币进群奖池）\n现在有4325金币')
+    expect((await player('alice')).currency).toBe(1000 - 100 + 3600 - 175)
+    expect(await fund()).toBe(175)
+    expect(rows).toBe(2)
+  })
+
+  it('颜色认中英文、不分大小写，金额和颜色先后随意；别名 /轮盘赌、/roulette 也能触发', async () => {
+    config = { ...defaultConfig, ignore_cd_users: ['alice'] } // 连着开，不用等冷却
+    await give('alice', 1000)
+    land(2) // 2 是黑
+    expect(text(await cmd('轮盘', '黑 100'))).toContain('🎲 开出 2 · ⚫黑\n🎉 你押⚫黑，押中了！净赚95金币（5金币进群奖池）')
+    expect(text(await cmd('轮盘赌', 'BLACK 100'))).toContain('🎉 你押⚫黑，押中了')
+    expect(text(await cmd('roulette', '100 black'))).toContain('🎉 你押⚫黑，押中了')
+    land(36) // 红号里最大的
+    expect(text(await cmd('轮盘', 'RED 100'))).toContain('🎲 开出 36 · 🔴红\n🎉 你押🔴红，押中了')
+    land(0)
+    expect(text(await cmd('轮盘', 'Green 100'))).toContain('🎉 你押🟢绿，押中了！净赚3325金币')
+    // 五局都开了：四局押中红 / 黑各到账 95，一局押绿到账 3325
+    expect((await player('alice')).currency).toBe(1000 + 95 * 4 + 3325)
+  })
+
+  it('不会用就回用法，不写库：金额不是正整数、只给颜色、颜色不认识、同一个给了两遍', async () => {
+    await give('alice', 1000)
+    for (const args of ['0 红', '-5 红', '5.5 红', 'abc', '红', '500 紫', '500 红 黑', '500 600 红', '红 500 600', '一 500']) {
+      const [s, rows] = await run('轮盘', args)
+      expect(text(s), args).toMatch(/^用法：\n\/轮盘 —— /)
+      // 用法里要点明打字是发不出按键时的退路
+      expect(text(s), args).toContain('发不出按键时，直接打字：/轮盘 金额 红')
+      expect(rows, args).toBe(0)
+    }
+    expect(await player('alice')).toMatchObject({ currency: 1000, data: {} })
+  })
+
+  it('低于下限、高于上限都不开：打字直开和只带金额都先拦下，不发键盘', async () => {
+    await give('alice', 100000)
+    for (const [args, reply] of [
+      ['99 红', '押得太少了：一注至少100金币'],
+      ['5001 红', '押得太多了：一注最多5000金币'],
+      ['99', '押得太少了：一注至少100金币'],
+      ['5001', '押得太多了：一注最多5000金币'],
+    ] as const) {
+      const [s, rows] = await run('轮盘', args)
+      expect(s.replies, args).toEqual([reply])
+      expect(rows, args).toBe(0)
+    }
+  })
+
+  it('余额不够不开，不写库、不记冷却', async () => {
+    await give('alice', 400)
+    const [s, rows] = await run('轮盘', '500 红')
+    expect(text(s)).toBe('余额不足：押500金币，你只有400金币')
+    expect(rows).toBe(0)
+    expect(await player('alice')).toMatchObject({ currency: 400, data: {} })
+
+    // 没记冷却：钱一到手马上能开
+    await give('alice', 1000)
+    land(16)
+    expect(text(await cmd('轮盘', '500 红'))).toContain('押中了')
+  })
+
+  it('冷却 60 秒：冷却中提示剩余时间、不写库；过了能再开；无视冷却名单里的人不用等', async () => {
+    await give('alice', 100000)
+    land(2)
+    await cmd('轮盘', '100 黑')
+    vi.setSystemTime(WED + 1000)
+    const [waiting, rows] = await run('轮盘', '100 黑')
+    expect(text(waiting)).toBe('轮盘冷却中，剩余时间：59秒')
+    expect(rows).toBe(0)
+    vi.setSystemTime(WED + 59 * 1000)
+    expect(text(await cmd('轮盘', '100 黑'))).toBe('轮盘冷却中，剩余时间：1秒')
+    vi.setSystemTime(WED + 60 * 1000)
+    expect(text(await cmd('轮盘', '100 黑'))).toContain('🎲 开出 2 · ⚫黑')
+
+    config = { ...defaultConfig, ignore_cd_users: ['alice'] }
+    expect(text(await cmd('轮盘', '100 黑'))).toContain('🎲 开出 2 · ⚫黑')
+  })
+
+  it('抽成配成 0：赢了不入池、文案不提奖池；返还倍数配成 1：净赚 0、税 0', async () => {
+    config = { ...defaultConfig, roulette_tax_rate: 0 }
+    await give('alice', 1000)
+    land(16)
+    const [s, rows] = await run('轮盘', '500 红')
+    expect(text(s)).toBe('🎲 开出 16 · 🔴红\n🎉 你押🔴红，押中了！净赚500金币\n现在有1500金币')
+    expect(await fund()).toBe(0)
+    expect(rows).toBe(1) // 只有玩家行
+
+    config = { ...defaultConfig, roulette_red_black_payout: 1 }
+    vi.setSystemTime(WED + 60 * 1000)
+    land(16)
+    const [even, more] = await run('轮盘', '500 红')
+    expect(text(even)).toBe('🎲 开出 16 · 🔴红\n🎉 你押🔴红，押中了！净赚0金币\n现在有1500金币')
+    expect(await fund()).toBe(0)
+    expect(more).toBe(1)
+  })
+
+  it('/轮盘 金额：发一排颜色按键，点一个就开；再点、别人点、过了 60 秒点都不开', async () => {
+    await give('alice', 1000, '爱丽丝', { value: 300, master: 'bob' })
+    const [s, rows] = await run('轮盘', '500')
+    expect(rows).toBe(0) // 发键盘不写库
+    expect(s.replies).toHaveLength(1)
+    const { content, buttons } = keyboardReply(s)
+    expect(content).toBe(
+      ['🎲 轮盘 · 下注 500 金币', '60 秒内点一个颜色开转', '🔴 红 / ⚫ 黑：18/37，押中返 ×2', '🟢 绿：1/37，押中返 ×36'].join('\n'),
+    )
+    expect(buttons).toHaveLength(1)
+    const [red] = buttons[0]!
+    expect(buttons[0]!.map((b) => b.action.data)).toEqual([`r:500:${EXPIRE}:alice:${G}`, `b:500:${EXPIRE}:alice:${G}`, `g:500:${EXPIRE}:alice:${G}`])
+    expect(buttons[0]!.map((b) => b.render_data.label)).toEqual(['🔴红 500', '⚫黑 500', '🟢绿 500'])
+    expect(buttons[0]!.map((b) => b.render_data.style)).toEqual([3, 0, 1])
+    expect(buttons[0]!.map((b) => b.render_data.visited_label)).toEqual(['已押红 500', '已押黑 500', '已押绿 500'])
+    expect(buttons[0]!.map((b) => b.id)).toEqual(['roulette', 'roulette_2', 'roulette_3'])
+    for (const b of buttons[0]!) {
+      expect(b.group_id).toBe(String(EXPIRE)) // 同一组：点一个其余置灰
+      expect(b.action.permission).toEqual({ type: 0, specify_user_ids: ['alice'] }) // 只许发起人点
+    }
+
+    land(16)
+    const ok = await press(red!.action.data!)
+    expect(text(ok.session)).toBe('🎲 开出 16 · 🔴红\n🎉 你押🔴红，押中了！净赚475金币（25金币进群奖池）\n现在有1475金币')
+    expect(ok.rows).toBe(2) // 玩家行、奖池
+    // 不碰身价和主仆关系；开过哪一局记在同一行里
+    expect(await player('alice')).toMatchObject({ currency: 1475, value: 300, master: 'bob', data: { rouletteAt: WED, rouletteRound: EXPIRE } })
+
+    // 同一条消息再点一次：开过了（防重放排在冷却前面，说的就是这句）
+    const again = await press(red!.action.data!)
+    expect(text(again.session)).toBe('这一局已经开过了，要再来一局重新发 /轮盘')
+    expect(again.rows).toBe(0)
+
+    // 别人点：无权限
+    const stranger = await press(red!.action.data!, { id: 'mallory' })
+    expect(stranger.code).toBe(4)
+    expect(stranger.session.replies).toHaveLength(0)
+
+    // 过了 60 秒再点：过期
+    vi.setSystemTime(EXPIRE + 1)
+    const black = buttons[0]![1]!
+    const late = await press(black.action.data!, { id: 'alice', buttonId: black.id })
+    expect(text(late.session)).toBe('这一局已经过了 60 秒，重新发 /轮盘 开一局')
+    expect(late.rows).toBe(0)
+    expect((await player('alice')).currency).toBe(1475)
+  })
+
+  it('按键数据解析不了或有效期异常就回应失败；私聊里点不了', async () => {
+    const invalid = [
+      '', `r:500:${EXPIRE}:alice`, `r:500:${EXPIRE}:alice:${G}:extra`,
+      `x:500:${EXPIRE}:alice:${G}`, `r:0:${EXPIRE}:alice:${G}`, `r:5.5:${EXPIRE}:alice:${G}`,
+      `r:500:abc:alice:${G}`, `r:500:0:alice:${G}`, `r:500:${EXPIRE + 1}:alice:${G}`,
+      `r:500:${EXPIRE}::${G}`, `r:500:${EXPIRE}:alice:`,
+    ]
+    for (const bad of invalid) expect((await press(bad)).code, JSON.stringify(bad)).toBe(1)
+    const mine = `r:500:${EXPIRE}:alice:${G}`
+    expect((await press(mine, { id: 'alice', scene: 'c2c' })).code).toBe(4)
+    expect(db.rowsWritten).toBe(0)
+  })
+
+  it('按键按点击时的配置检查下注上下限，失败不写库也不消耗菜单', async () => {
+    await give('alice', 1000)
+    const data = keyboardReply(await cmd('轮盘', '500')).buttons[0]![0]!.action.data!
+    config = { ...defaultConfig, roulette_min_bet: 600 }
+    const below = await press(data)
+    expect(text(below.session)).toBe('押得太少了：一注至少600金币')
+    expect(below.rows).toBe(0)
+    config = { ...defaultConfig, roulette_max_bet: 400 }
+    const above = await press(data)
+    expect(text(above.session)).toBe('押得太多了：一注最多400金币')
+    expect(above.rows).toBe(0)
+    config = { ...defaultConfig }
+    land(16)
+    expect(text((await press(data)).session)).toContain('押中了')
+  })
+
+  it('发出键盘后、点之前钱被花掉了：点的时候提示余额不够，不写库，这一局还能等钱回来再点', async () => {
+    await give('alice', 1000)
+    const data = keyboardReply(await cmd('轮盘', '500')).buttons[0]![0]!.action.data!
+    await give('alice', 100)
+    const broke = await press(data)
+    expect(text(broke.session)).toBe('余额不足：押500金币，你只有100金币')
+    expect(broke.rows).toBe(0)
+
+    // 没开成就不算开过，也没记冷却
+    await give('alice', 1000)
+    land(16)
+    expect(text((await press(data)).session)).toContain('押中了')
+    expect((await player('alice')).currency).toBe(1475)
+  })
+
+  it('/轮盘：九宫格每行一个预设金额（100 / 500 / 1000），点 500 那行的绿开出 0 就是 36 倍', async () => {
+    await give('alice', 1000)
+    const [s, rows] = await run('轮盘')
+    expect(rows).toBe(0)
+    const { content, buttons } = keyboardReply(s)
+    expect(content.split('\n')).toEqual([
+      '🎲 轮盘 · 点一格开转（60 秒内）',
+      '🔴 红 / ⚫ 黑：18/37，押中返 ×2',
+      '🟢 绿：1/37，押中返 ×36',
+      '要下别的数（或发不出按键时）：/轮盘 金额 红',
+    ])
+    expect(buttons.map((row) => row.map((b) => b.render_data.label))).toEqual([
+      ['🔴红 100', '⚫黑 100', '🟢绿 100'],
+      ['🔴红 500', '⚫黑 500', '🟢绿 500'],
+      ['🔴红 1000', '⚫黑 1000', '🟢绿 1000'],
+    ])
+    expect(buttons.map((row) => row.map((b) => b.action.data?.split(':').slice(0, 2).join(':')))).toEqual([
+      ['r:100', 'b:100', 'g:100'],
+      ['r:500', 'b:500', 'g:500'],
+      ['r:1000', 'b:1000', 'g:1000'],
+    ])
+    // 整个九宫格是一组：点一格全灰，但每个按键的 ID 都不同
+    expect(new Set(buttons.flat().map((b) => b.group_id))).toEqual(new Set([String(EXPIRE)]))
+    expect(new Set(buttons.flat().map((b) => b.id)).size).toBe(9)
+
+    land(0)
+    const green = buttons[1]![2]!
+    const click = await press(green.action.data!, { id: 'alice', buttonId: green.id })
+    expect(text(click.session)).toContain('🎉 你押🟢绿，押中了！净赚16625金币（875金币进群奖池）')
+    expect((await player('alice')).currency).toBe(1000 - 500 + 18000 - 875)
+    // 换一格再点也是开过了
+    expect(text((await press(buttons[0]![0]!.action.data!)).session)).toBe('这一局已经开过了，要再来一局重新发 /轮盘')
+  })
+
+  it('九宫格的预设金额跟着上下限走：最高下注 300 只剩一行 100；比最低下注还小就不发键盘', async () => {
+    await give('alice', 1000)
+    config = { ...defaultConfig, roulette_max_bet: 300 }
+    const few = keyboardReply(await cmd('轮盘'))
+    expect(few.buttons.map((row) => row.map((b) => b.render_data.label))).toEqual([['🔴红 100', '⚫黑 100', '🟢绿 100']])
+
+    config = { ...defaultConfig, roulette_max_bet: 50 }
+    const [none, rows] = await run('轮盘')
+    expect(none.replies).toEqual(['轮盘的最低下注（100）比最高下注（50）还高，找管理员改好配置再玩'])
+    expect(rows).toBe(0)
+  })
+
+  it('金额太长放不进按键时，在标题列出完整金额，按钮用行号对应', async () => {
+    config = { ...defaultConfig, roulette_min_bet: 1000001, roulette_max_bet: 10000010 }
+    const { content, buttons } = keyboardReply(await cmd('轮盘'))
+    expect(content).toContain('第1档：1000001 金币')
+    expect(content).toContain('第2档：5000005 金币')
+    expect(content).toContain('第3档：10000010 金币')
+    expect(buttons.map((row) => row[0]!.render_data.label)).toEqual(['🔴红 1档', '🔴红 2档', '🔴红 3档'])
+    for (const b of buttons.flat()) expect(b.render_data.label.length).toBeLessThanOrEqual(10)
+  })
+
+  it('机器人发不出按键（没有 markdown 权限）：退回文字让人打字，不写库', async () => {
+    await give('alice', 1000)
+    const written = db.rowsWritten
+    const fallback = '发不出按键（机器人可能没有 markdown 权限）。直接打字开：/轮盘 金额 红（或 黑、绿）'
+    const amount = await cmdNoKeyboard('轮盘', '500')
+    expect(amount.replies).toEqual([fallback])
+    const grid = await cmdNoKeyboard('轮盘')
+    expect(grid.replies).toEqual([fallback])
+    expect(db.rowsWritten - written).toBe(0)
+    // 打字照样能开
+    land(16)
+    expect(text(await cmd('轮盘', '500 红'))).toContain('押中了')
+  })
+
+  it('按键和命令走同一个外壳：跨周后的第一次点击先发上周回顾，再按新一期的数据算', async () => {
+    await give('alice', 500)
+    vi.setSystemTime(MONDAY - 30 * 1000) // 周日 23:59:30，还在上一周
+    const data = keyboardReply(await cmd('轮盘', '500')).buttons[0]![0]!.action.data!
+    vi.setSystemTime(MONDAY + 10 * 1000)
+    const click = await press(data)
+    expect(click.session.replies).toHaveLength(2)
+    expect(click.session.replies[0]).toContain('🔄 每周重置已自动执行！重置了1个玩家数据')
+    // 换期后余额归零：这一局押不起，只写了群那一行
+    expect(click.session.replies[1]).toBe('余额不足：押500金币，你只有0金币')
+    expect(click.rows).toBe(1)
+  })
+
+  it('周重置后领到奖金也不能重放上一期已结算的菜单', async () => {
+    await give('alice', 1000)
+    await addFund(db, G, 500)
+    vi.setSystemTime(MONDAY - 30 * 1000)
+    const data = keyboardReply(await cmd('轮盘', '500')).buttons[0]![0]!.action.data!
+    land(16)
+    expect(text((await press(data)).session)).toContain('押中了')
+
+    vi.setSystemTime(MONDAY + 10 * 1000)
+    expect(text(await cmd('领取利息'))).toContain('领取到上周群奖池奖金525金币')
+    const replay = await press(data)
+    expect(text(replay.session)).toContain('已经开过了')
+    expect(replay.rows).toBe(0)
+    expect((await player('alice')).currency).toBe(525)
+  })
+
+  it('无视冷却也挡住交错重放：结算 A、再结算 B，打字开局后 A 和 B 都不能再开', async () => {
+    config = { ...defaultConfig, ignore_cd_users: ['alice'] }
+    await give('alice', 1000)
+    const a = keyboardReply(await cmd('轮盘', '100')).buttons[0]![0]!.action.data!
+    vi.setSystemTime(WED + 1000)
+    const b = keyboardReply(await cmd('轮盘', '100')).buttons[0]![0]!.action.data!
+
+    land(0)
+    expect(text((await press(a)).session)).toContain('没押中')
+    const lostReplay = await press(a)
+    expect(text(lostReplay.session)).toContain('已经开过了')
+    expect(lostReplay.rows).toBe(0)
+    land(16)
+    expect(text((await press(b)).session)).toContain('押中了')
+    expect(text(await cmd('轮盘', '100 红'))).toContain('押中了')
+    for (const data of [a, b]) {
+      const replay = await press(data)
+      expect(text(replay.session)).toBe('这一局已经开过了，要再来一局重新发 /轮盘')
+      expect(replay.rows).toBe(0)
+    }
+    expect((await player('alice')).currency).toBe(1090)
+    expect(await fund()).toBe(10)
+  })
+
+  it('轮盘按键不能移到别的群：即使点的人是发起人，也返回无权限且不写库', async () => {
+    await give('alice', 1000)
+    const data = keyboardReply(await cmd('轮盘', '500')).buttons[0]![0]!.action.data!
+    const other = await press(data, { id: 'alice', targetId: 'OTHER_GROUP' })
+    expect(other.code).toBe(4)
+    expect(other.session.replies).toEqual([])
+    expect(other.rows).toBe(0)
+  })
+
+  it('玩家读完后群已换期：中止轮盘结算，不写旧期余额也不入池', async () => {
+    await give('alice', 1000)
+    const data = keyboardReply(await cmd('轮盘', '500')).buttons[0]![0]!.action.data!
+    const before = raw('alice')
+    const realRun = db.run.bind(db)
+    let reset = false
+    db.run = async (sql, ...params) => {
+      if (!reset && sql.includes('INSERT INTO {players}')) {
+        reset = true
+        expect(await manualReset(db, G, 1, WED + 1, config)).not.toBeNull()
+      }
+      return realRun(sql, ...params)
+    }
+    land(16)
+    const result = await press(data)
+    expect(reset).toBe(true)
+    expect(text(result.session)).toContain('本群刚刚换期，本次操作已中止')
+    expect(result.session.acks).toEqual([1])
+    expect(result.rows).toBe(1) // 只有手动换期的群行
+    expect(raw('alice')).toEqual(before)
+    expect(await fund()).toBe(0)
+  })
+
+  it('退群清档、重新拿到金币后，仍不能再点已结算的菜单', async () => {
+    await give('alice', 1000)
+    await give('bob', 1000)
+    const data = keyboardReply(await cmd('轮盘', '500')).buttons[0]![0]!.action.data!
+    land(16)
+    expect(text((await press(data)).session)).toContain('押中了')
+    await removeMember(db, G, 'alice', WED + 1)
+    expect(await player('alice')).toMatchObject({ currency: 0, data: { rouletteRound: EXPIRE } })
+    expect(await marketEntries()).toHaveLength(1)
+    vi.setSystemTime(WED + 1000)
+    expect(text(await cmd('转账', '500', { id: 'bob', at: [{ id: 'alice' }] }))).toContain('成功转账')
+    const replay = await press(data)
+    expect(text(replay.session)).toContain('已经开过了')
+    expect(replay.session.acks).toEqual([3])
+    expect(replay.rows).toBe(0)
+    expect((await player('alice')).currency).toBe(500)
+    expect(await fund()).toBe(75)
+  })
+
+  it('同一局的两下同时进来：只开一次，钱只扣一遍', async () => {
+    await give('alice', 1000)
+    const data = keyboardReply(await cmd('轮盘', '500')).buttons[0]![0]!.action.data!
+    land(16)
+    // 第一下读完、写回之前，第二下先写了进去
+    const realRun = db.run.bind(db)
+    let raced = false
+    db.run = async (sql, ...params) => {
+      if (!raced && sql.includes('INSERT INTO {players}')) {
+        raced = true
+        const second = await runButton(plugin, 'roulette', data, { session: { targetId: G, userId: 'alice' }, ctx: { db, config, services } })
+        expect(text(second.session)).toContain('押中了')
+      }
+      return realRun(sql, ...params)
+    }
+    const first = await press(data)
+    expect(raced).toBe(true)
+    // 第一下带着旧的版本号写不进去，重读时看到这一局已经开过了
+    expect(text(first.session)).toBe('这一局已经开过了，要再来一局重新发 /轮盘')
+    expect((await player('alice')).currency).toBe(1475)
+    expect(await fund()).toBe(25)
+  })
+
+  it('帮助：规则说明里的轮盘，数字从配置来，冷却不是整分钟时说秒；抽成是 0 就不提；指令表里有「小游戏」', async () => {
+    const s = text(await cmd('奴隶帮助'))
+    expect(s).toContain(
+      '轮盘：押红、黑（各 18/37）或绿（开出 0，1/37）：押中红 / 黑返 2 倍、押中绿返 36 倍（含本金），没押中注就没了。一注 100–5000 金币，冷却 1分钟，赢的钱抽 5% 进群奖池。不影响身价和主仆关系',
+    )
+    expect(s).toMatch(/【小游戏】\n\/轮盘 \[金额\] \[红\|黑\|绿\] - .*按键需要 markdown 权限/)
+    // 奖池的进项里多了轮盘的抽成（重置帮助里也是同一份清单）
+    for (const reply of [s, text(await cmd('奴隶重置帮助'))]) {
+      expect(reply).toContain('抢劫失败的罚金、轮盘赢钱的抽成、决斗参赛费里没作为奖励发回的部分都进群奖池')
+    }
+
+    config = { ...defaultConfig, roulette_cooldown: 90, roulette_min_bet: 5, roulette_max_bet: 500, roulette_tax_rate: 0 }
+    const tuned = text(await cmd('奴隶帮助'))
+    expect(tuned).toContain('一注 5–500 金币，冷却 90秒。不影响身价和主仆关系')
+    expect(tuned).toContain('抢劫失败的罚金、决斗参赛费里没作为奖励发回的部分都进群奖池')
+    expect(tuned).not.toContain('轮盘赢钱的抽成')
+    expect(text(await cmd('奴隶重置帮助'))).not.toContain('轮盘赢钱的抽成')
+  })
+})
+
 describe('出图', () => {
   it('t2i 有 renderUrl 时发图片地址，渲染失败退回文字', async () => {
     const renderUrl = vi.fn().mockResolvedValue({ url: 'https://t2i.example/text2img/data/x.jpeg' })
@@ -1238,5 +1766,22 @@ describe('指令表', () => {
     const claim = commands().find((c) => c.name === '领取利息')
     expect(claim?.aliases).toEqual(['领取奖金'])
     expect(allNames()).toContain('领取奖金')
+  })
+
+  it('/轮盘 及其别名在指令表里，所有格子的 ID 都映射到同一个回调', () => {
+    const roulette = commands().find((c) => c.name === '轮盘')
+    expect(roulette?.aliases).toEqual(['轮盘赌', 'roulette'])
+    expect(roulette?.usage).toBe('/轮盘 · /轮盘 金额 · /轮盘 金额 红')
+    const buttons = normalizePlugin(plugin).buttons.filter((b) => b.id === 'roulette' || b.id.startsWith('roulette_'))
+    expect(buttons).toHaveLength(9)
+    expect(new Set(buttons.map((b) => b.handler)).size).toBe(1)
+  })
+
+  it('每条命令都放得进 QQ 指令面板：名称宽度 ≤14、描述 ≤30（汉字算 2），不用等构建时的截断警告', () => {
+    const width = (s: string) => [...s].reduce((w, ch) => w + (ch.codePointAt(0)! <= 0x7f ? 1 : 2), 0)
+    for (const c of commands()) {
+      expect([c.name, ...(c.aliases ?? [])].some((n) => width(n) <= 14), c.name).toBe(true)
+      if (c.description) expect(width(c.description), c.name).toBeLessThanOrEqual(30)
+    }
   })
 })

@@ -38,6 +38,10 @@ export interface PlayerData {
   battleAt?: number
   /** 作为主人上次参加排位赛 */
   rankingAt?: number
+  /** 上次结算轮盘的时刻，用当前配置算冷却 */
+  rouletteAt?: number
+  /** 已结算轮盘菜单的最大过期时刻：同一张或更早签发的菜单都不能再开 */
+  rouletteRound?: number
   /** 被现在的主人买下的时刻，「我的奴隶」按它排序，序号才稳定 */
   boughtAt?: number
   /** 领过哪一期结束时的群奖池奖金（FundPrize.season），同一期只发一次 */
@@ -78,17 +82,23 @@ export function freshPlayer(id: string, cfg: Config, nickname = '', ver = 0): Pl
 
 /**
  * 行 → 当前这一期的玩家。每周重置不改任何玩家行：行上记着自己是第几期的，
- * 读到旧一期的就当成刚重置过（只留昵称），等这个人下次真有写入时顺手覆盖掉
+ * 读到旧一期的就当成刚重置过，等这个人下次真有写入时顺手覆盖掉。轮盘防重放水位不是游戏进度：
+ * 重置后 60 秒内还能收到旧菜单的回调，因此不能把已开过的菜单重新放行
  */
 export function toPlayer(row: PlayerRow | null | undefined, id: string, season: number, cfg: Config): Player {
   if (!row) return freshPlayer(id, cfg)
-  if (row.season !== season) return freshPlayer(id, cfg, cfg.reset_keep_nickname ? row.nickname : '', row.ver)
   let data: PlayerData = {}
   try {
     const parsed = JSON.parse(row.data) as PlayerData | null
     if (parsed && typeof parsed === 'object') data = parsed
   } catch {
     // 坏数据当成空的，下次写入会重新写好
+  }
+  if (row.season !== season) {
+    const fresh = freshPlayer(id, cfg, cfg.reset_keep_nickname ? row.nickname : '', row.ver)
+    const round = data.rouletteRound
+    if (round !== undefined && Number.isSafeInteger(round) && round > 0) fresh.data.rouletteRound = round
+    return fresh
   }
   let currency = row.currency
   // 旧版把存款单独记在 data.bank.balance：读到就并进余额，字段删掉。不为此单独写库，下次写回时自然落盘

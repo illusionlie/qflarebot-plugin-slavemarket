@@ -2,6 +2,7 @@ import type { Config } from '../config.js'
 import type { Game, GameReply } from '../game.js'
 import { round2 } from '../model.js'
 import { type HelpGroup, helpHtml, renderImage } from '../render.js'
+import { everyText } from '../time.js'
 
 const pct = (rate: number) => `${round2(rate * 100)}%`
 
@@ -53,9 +54,18 @@ function rules(cfg: Config): HelpGroup {
       desc: `抢到的钱按对方的防盗率打折。可以 @ 自己的主人下手，赃款 ×${cfg.rob_master_loot_multi}。这是拼命的买卖：抢到了自己也掉身价（-${pct(cfg.rob_success_value_loss)}）；失败罚钱进群奖池，拿不出钱就掉身价（-${pct(cfg.rob_fail_value_loss)}）`,
     },
     {
+      emoji: '🎲',
+      command: '轮盘',
+      desc: `押红、黑（各 18/37）或绿（开出 0，1/37）：押中红 / 黑返 ${cfg.roulette_red_black_payout} 倍、押中绿返 ${cfg.roulette_green_payout} 倍（含本金），没押中注就没了。一注 ${cfg.roulette_min_bet}–${cfg.roulette_max_bet} 金币，冷却 ${everyText(cfg.roulette_cooldown)}${
+        cfg.roulette_tax_rate > 0 ? `，赢的钱抽 ${pct(cfg.roulette_tax_rate)} 进群奖池` : ''
+      }。不影响身价和主仆关系`,
+    },
+    {
       emoji: '🎁',
       command: '群奖池',
-      desc: `购买手续费、赎身溢价、转账手续费、抢劫失败的罚金、决斗参赛费里没作为奖励发回的部分都进群奖池。每周换期时按身价榜前三 ${pct(cfg.fund_payout_top1)} / ${pct(cfg.fund_payout_top2)} / ${pct(cfg.fund_payout_top3)} 发放，发 /领取利息 领取`,
+      desc: `购买手续费、赎身溢价、转账手续费、抢劫失败的罚金、${
+        cfg.roulette_tax_rate > 0 ? '轮盘赢钱的抽成、' : ''
+      }决斗参赛费里没作为奖励发回的部分都进群奖池。每周换期时按身价榜前三 ${pct(cfg.fund_payout_top1)} / ${pct(cfg.fund_payout_top2)} / ${pct(cfg.fund_payout_top3)} 发放，发 /领取利息 领取`,
     },
     {
       emoji: '🔄',
@@ -94,6 +104,12 @@ const COMMANDS: HelpGroup[] = [
       { emoji: '⚔️', command: '/决斗 我的奴隶序号 对手', desc: '让你的奴隶与其他奴隶决斗，败者身价下降，参赛费没发回的部分进群奖池；对手可以 @，也可以是你另一个奴隶的序号', example: '/决斗 1 @小明' },
       { emoji: '🏆', command: '/参加排位赛 序号', desc: '让奴隶参加排位赛，提升段位获得奖励；身价越高越容易赢', example: '/参加排位赛 1' },
       { emoji: '📊', command: '/排位赛', desc: '查看自己奴隶的段位和分数', example: '/排位赛' },
+    ],
+  },
+  {
+    title: '小游戏',
+    items: [
+      { emoji: '🎲', command: '/轮盘 [金额] [红|黑|绿]', desc: '押红、黑、绿开轮盘（也可以发 /轮盘赌 或 /roulette）：不带金额发九宫格、只带金额发一排颜色，点一下开转；金额和颜色都带就直接开。按键需要 markdown 权限，发不出时打字', example: '/轮盘 或 /轮盘 500 红' },
     ],
   },
   {
