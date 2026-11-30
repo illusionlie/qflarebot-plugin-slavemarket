@@ -3,7 +3,6 @@ import { type Game, type GameReply, noTarget } from '../game.js'
 import { type Bank, type Player, bankOf, nameOf, pendingInterest, protectOf, round2, touchBank } from '../model.js'
 import { type FundPrize, fundAmount } from '../store.js'
 import { positiveInt } from '../targets.js'
-import { amount } from '../text.js'
 
 const percent = (rate: number) => `${round2(rate * 100)}%`
 
@@ -20,18 +19,12 @@ export async function upgradeCredit(game: Game): Promise<GameReply> {
   return game.mutate([game.userId], (ps) => {
     const me = ps.get(game.userId)!
     const bank = bankOf(me, game.cfg, game.now)
-    if (me.currency < bank.upgradePrice) return { save: [], result: `银行 · 信用升级余额不足\n需要 ${amount(bank.upgradePrice)} 金币 · 余额 ${amount(me.currency)} 金币` }
+    if (me.currency < bank.upgradePrice) return { save: [], result: `升级失败！升级需要${bank.upgradePrice}金币\n当前余额：${me.currency}金币` }
     upgradeOnce(me, bank, game.cfg)
     me.data.bank = bank
     return {
       save: [me],
-      result: [
-        '银行 · 信用升级成功',
-        `信用 Lv.${bank.level} · 余额 ${amount(me.currency)} 金币`,
-        '',
-        `计息额度 ${amount(bank.limit)} 金币 · 防盗率 ${percent(protectOf(bank, game.cfg))}`,
-        `下次升级费用 ${amount(bank.upgradePrice)} 金币`,
-      ].join('\n'),
+      result: `升级成功！当前信用等级：${bank.level}\n当前计息额度：${bank.limit}金币\n防盗率：${percent(protectOf(bank, game.cfg))}\n下次升级费用：${bank.upgradePrice}金币\n当前余额：${me.currency}金币`,
     }
   })
 }
@@ -47,18 +40,11 @@ export async function autoUpgradeCredit(game: Game): Promise<GameReply> {
       spent += upgradeOnce(me, bank, game.cfg)
       upgrades++
     }
-    if (!upgrades) return { save: [], result: `银行 · 一键升级余额不足\n需要 ${amount(bank.upgradePrice)} 金币 · 余额 ${amount(me.currency)} 金币` }
+    if (!upgrades) return { save: [], result: `升级失败！当前升级需要${bank.upgradePrice}金币\n当前余额：${me.currency}金币` }
     me.data.bank = bank
     return {
       save: [me],
-      result: [
-        '银行 · 一键升级成功',
-        `升级 ${upgrades} 次 · 信用 Lv.${bank.level}`,
-        `总花费 ${amount(spent)} 金币 · 余额 ${amount(me.currency)} 金币`,
-        '',
-        `计息额度 ${amount(bank.limit)} 金币 · 防盗率 ${percent(protectOf(bank, game.cfg))}`,
-        `下次升级费用 ${amount(bank.upgradePrice)} 金币`,
-      ].join('\n'),
+      result: `一键升级成功！\n共升级 ${upgrades} 次\n当前信用等级：Lv.${bank.level}\n总花费：${spent}金币\n剩余余额：${me.currency}金币\n下次升级费用：${bank.upgradePrice}金币\n当前计息额度：${bank.limit}金币\n防盗率：${percent(protectOf(bank, game.cfg))}`,
     }
   })
 }
@@ -78,16 +64,16 @@ export async function bankInfo(game: Game): Promise<GameReply> {
   const bank = bankOf(me, cfg, game.now)
   const bonus = claimableBonus(me, game.group.board?.prize ?? null)
   return [
-    '银行 · 账户概览',
-    `余额 ${amount(me.currency)} 金币 · 信用 Lv.${bank.level}`,
-    '',
-    `可领利息 ${amount(pendingInterest(bank, cfg, game.now))} 金币`,
-    `群奖池 ${amount(await fundAmount(game.db, game.groupId))} 金币 · ${bonus > 0 ? `上周待领奖金 ${amount(bonus)} 金币` : '暂无待领奖金'}`,
-    ...(bonus > 0 ? ['发送 /领取利息 可一并领取利息和奖金'] : []),
-    '',
-    `计息额度 ${amount(bank.limit)} 金币（超出部分不计息）`,
-    `每小时利率 ${percent(cfg.bank_interest_rate)} · 最多计息 ${cfg.bank_max_interest_hours} 小时`,
-    `防盗率 ${percent(protectOf(bank, cfg))} · 升级费用 ${amount(bank.upgradePrice)} 金币`,
+    '=====银行信息=====',
+    `信用等级：${bank.level}`,
+    `当前余额：${me.currency}金币`,
+    `计息额度：${bank.limit}金币（超出部分不计息）`,
+    `防盗率：${percent(protectOf(bank, cfg))}`,
+    `升级费用：${bank.upgradePrice}金币`,
+    `可领利息：${pendingInterest(bank, cfg, game.now)}金币`,
+    `利率说明：每小时${round2(cfg.bank_interest_rate * 100)}%，最多计算${cfg.bank_max_interest_hours}小时`,
+    `群奖池：当前${await fundAmount(game.db, game.groupId)}金币`,
+    bonus > 0 ? `你有待领的上周奖金${bonus}金币，发 /领取利息 领取` : '你目前没有待领的群奖池奖金',
   ].join('\n')
 }
 
@@ -102,15 +88,16 @@ export async function collectInterest(game: Game): Promise<GameReply> {
     if (interest <= 0 && bonus <= 0) {
       // 名单里有自己但已经领过：说清楚，别让人以为奖金没发
       const claimed = prize !== null && me.data.prizeClaimed === prize.season && prize.winners.some((w) => w.id === me.id)
-      return { save: [], result: claimed ? '银行 · 暂无可领取款项\n上周的群奖池奖金已领取' : '银行 · 暂无可领取款项\n利息每小时结算一次' }
+      return { save: [], result: claimed ? '上周的群奖池奖金你已经领过了' : '当前没有可领取的利息，每小时结算一次' }
     }
     me.currency = round2(me.currency + interest + bonus)
     me.data.bank!.accrued = 0
     // 防重复领只靠这一行自己的版本号：并发两次领取，后一次校验失败重读时会看到标记
     if (bonus > 0) me.data.prizeClaimed = prize!.season
-    const lines = ['银行 · 领取成功', `余额 ${amount(me.currency)} 金币`, '']
-    if (interest > 0) lines.push(`利息 ${amount(interest)} 金币`)
-    if (bonus > 0) lines.push(`上周群奖池奖金 ${amount(bonus)} 金币 · 身价榜第 ${prize!.winners.find((w) => w.id === me.id)!.rank} 名`)
+    const lines: string[] = []
+    if (interest > 0) lines.push(`成功领取利息${interest}金币`)
+    if (bonus > 0) lines.push(`领取到上周群奖池奖金${bonus}金币（身价榜第${prize!.winners.find((w) => w.id === me.id)!.rank}名）`)
+    lines.push(`当前余额：${me.currency}金币`)
     return { save: [me], result: lines.join('\n') }
   })
 }
@@ -118,20 +105,20 @@ export async function collectInterest(game: Game): Promise<GameReply> {
 /** 转账：/转账 金额 @群友。上游先扣自己、再给对方分两次写，这里一条语句写两个人；手续费进群奖池 */
 export async function transfer(game: Game, args: string[]): Promise<GameReply> {
   const target = game.mentions[0]?.id
-  if (!target) return noTarget(game, '银行 · 转账缺少收款人\n用法：/转账 金额 @群友')
-  if (target === game.userId) return '银行 · 无法转账\n不能给自己转账'
-  const coins = args.map(positiveInt).find((n) => n !== undefined)
-  if (!coins) return '银行 · 转账缺少有效金额\n例如：/转账 500 @群友'
+  if (!target) return noTarget(game, '请使用@指定要转账的用户')
+  if (target === game.userId) return '不能给自己转账'
+  const amount = args.map(positiveInt).find((n) => n !== undefined)
+  if (!amount) return '请输入转账金额，例如 /转账 500 @群友'
   const cfg = game.cfg
-  if (coins < cfg.transfer_min_amount) return `银行 · 转账金额过低\n最低转账金额 ${amount(cfg.transfer_min_amount)} 金币`
-  const fee = Math.ceil(coins * cfg.transfer_fee_rate)
-  const total = coins + fee
+  if (amount < cfg.transfer_min_amount) return `转账金额不能低于${cfg.transfer_min_amount}金币`
+  const fee = Math.ceil(amount * cfg.transfer_fee_rate)
+  const total = amount + fee
   return game.mutate([game.userId, target], (ps) => {
     const me = ps.get(game.userId)!
     const to = ps.get(target)!
-    if (me.currency < total) return { save: [], result: `银行 · 转账余额不足\n需支付 ${amount(total)} 金币（含手续费 ${amount(fee)} 金币）` }
+    if (me.currency < total) return { save: [], result: `余额不足，需要${total}金币（含手续费${fee}）` }
     me.currency = round2(me.currency - total)
-    to.currency = round2(to.currency + coins)
-    return { save: [me, to], tax: fee, result: `银行 · 转账成功\n${nameOf(to)} 收到 ${amount(coins)} 金币\n\n手续费 ${amount(fee)} 金币进群奖池 · 余额 ${amount(me.currency)} 金币` }
+    to.currency = round2(to.currency + amount)
+    return { save: [me, to], tax: fee, result: `成功转账${amount}金币给${nameOf(to)}\n手续费：${fee}金币（进群奖池）\n剩余余额：${me.currency}金币` }
   })
 }
