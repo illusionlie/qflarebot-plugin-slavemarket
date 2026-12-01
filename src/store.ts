@@ -200,7 +200,10 @@ export function addFund(db: ScopedDB, groupId: string, amount: number): Promise<
  * 贫困线：排除默认实时身价后取本期倒数 n 位，和第 n 名并列的都算。
  * 市场已加载全群玩家，可以直接用其中的本期玩家算，不用再查一次。
  */
-export function poorOf(players: Pick<Player, 'id' | 'value' | 'currency' | 'master' | 'directCount'>[], cfg: Config): Set<string> {
+export function poorOf(
+  players: (Pick<Player, 'id' | 'value' | 'currency' | 'master' | 'directCount'> & { data?: PlayerData })[],
+  cfg: Config,
+): Set<string> {
   if (cfg.poverty_count <= 0) return new Set()
   const initial = defaultLiveValue(cfg)
   const ranked = players
@@ -464,6 +467,13 @@ export async function savePlayers(
   checks?: PlayerChecks,
 ): Promise<boolean> {
   if (!players.length) return true
+  // 同一批里出现同一个人会让 UPSERT 的后一行覆盖前一行，钱和状态都会算错。
+  // 正常路径不会这样拼；留一道防线，宁可报错也不能悄悄写错
+  const seen = new Set<string>()
+  for (const p of players) {
+    if (seen.has(p.id)) throw new RangeError(`Duplicate player in save batch: ${p.id}`)
+    seen.add(p.id)
+  }
   const batchSize = playerBatchSize(checks)
   const directCounts = checks?.directCounts ?? []
   if (batchSize === 0 || (directCounts.length > 0 && players.length > batchSize)) {
@@ -523,7 +533,15 @@ function compact(data: PlayerData): PlayerData {
 
 /** 退群：释放奴隶、清空存档，只在已结算的轮盘菜单还有效时暂留防重记录。 */
 export async function removeMember(db: ScopedDB, groupId: string, userId: string, now = Date.now()): Promise<void> {
-  await db.run("UPDATE {players} SET master = '', ver = ver + 1 WHERE group_id = ? AND master = ?;", groupId, userId)
+  // 释放的奴隶顺手清掉拍卖和求购：人已经走了，旧卡片和旧报价不能再跟着奴隶。
+  // 被清掉的求购不在这里退钱（纯 SQL 拿不到买家行）；买家可以 /取消请求 提前退，或等过期自动退
+  await db.run(
+    `UPDATE {players} SET master = '', ver = ver + 1,
+       data = json_remove(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.auction', '$.offers')
+     WHERE group_id = ? AND master = ?;`,
+    groupId,
+    userId,
+  )
   // 第 0 期不参与榜单和市场。重入后按新玩家读，只有轮盘的防重水位保留。
   const round = "json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.rouletteRound')"
   const liveRound = `typeof(${round}) = 'integer' AND ${round} >= ?`

@@ -235,6 +235,12 @@ describe('savePlayers', () => {
     const rows = db.sqlite.prepare('SELECT COUNT(*) AS n FROM p_slavemarket_players WHERE currency = 3').get() as { n: number }
     expect(rows.n).toBe(30)
   })
+
+  it('同一批写同一个人直接报错，不悄悄覆盖', async () => {
+    const g = await group()
+    const p = (await loadPlayers(db, G, ['dup'], g.season, cfg)).get('dup')!
+    await expect(savePlayers(db, G, g, [p, { ...p }], WED)).rejects.toThrow(/Duplicate player/)
+  })
 })
 
 describe('贫困线', () => {

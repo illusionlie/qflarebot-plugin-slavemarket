@@ -522,7 +522,7 @@ describe('实时身价', () => {
     expect(html).toContain('/购买奴隶 @群友')
   })
 
-  it('易主和赎身提交前只改一条直属关系，也会重算扣款前身价，分账与入池只结算一次', async () => {
+  it('强制购买提交前只改一条直属关系，也会重算扣款前身价，分账与入池只结算一次', async () => {
     await give('alice', 2000, '爱丽丝')
     await give('carol', 500, '卡罗尔', { value: 135 })
     await give('bob', 750, '鲍勃', { master: 'carol' })
@@ -540,27 +540,29 @@ describe('实时身价', () => {
       return realRun(sql, ...params)
     }
 
-    // Bob 买卖前的报价从 97 变为 100；收到额外分账、基础身价变化或易主都不参与报价。
-    const [buy, buyRows] = await run('购买奴隶', '', { id: 'alice', name: '爱丽丝', at: [bob] })
+    // 强制购买按提交时身价 ×2：鲍勃的直属从 0 变 1，报价从 97 变为 100，价格从 194 变为 200。
+    const [buy, buyRows] = await run('强制购买', '', { id: 'alice', name: '爱丽丝', at: [bob] })
     expect(concurrentMaster).toBeUndefined()
-    expect(text(buy)).toContain('成功从卡罗尔那里购买了鲍勃！花费了100.00金币（手续费10.00进群奖池），还剩1890.00金币')
-    expect(raw('alice')?.currency).toBe(1890)
-    expect(raw('carol')?.currency).toBe(600)
-    expect(raw('bob')).toMatchObject({ currency: 760, master: 'alice', value: 95 })
+    expect(text(buy)).toContain('强制买下了鲍勃！花费了200.00金币（手续费20.00进群奖池），还剩1780.00金币')
+    expect(text(buy)).toContain('卡罗尔获得了200.00金币，现在拥有700.00金币')
+    expect(text(buy)).toContain('鲍勃额外获得了20.00金币，现在拥有770.00金币')
+    expect(raw('alice')?.currency).toBe(1780)
+    expect(raw('carol')?.currency).toBe(700)
+    expect(raw('bob')).toMatchObject({ currency: 770, master: 'alice', value: 95 })
     expect(raw('child')?.master).toBe('bob')
-    expect(await fund()).toBe(10)
+    expect(await fund()).toBe(20)
     expect(buyRows).toBe(4)
 
-    // 只解绑 Bob 的直属群友，报价从 95.2 变为 92.2；不能用支付赎金后的余额或自由身身份再算。
+    // 只解绑 Bob 的直属群友，报价从 95.4 变为 92.4；不能用支付赎金后的余额或自由身身份再算。
     concurrentMaster = ''
     const [redeem, redeemRows] = await run('赎身', '', bob)
     expect(concurrentMaster).toBeUndefined()
-    expect(text(redeem)).toContain('成功以138.3金币买回了自己！')
-    expect(text(redeem)).toContain('92.2金币归爱丽丝（现在拥有1982.2金币），46.1金币进了群奖池')
-    expect(raw('alice')?.currency).toBe(1982.2)
-    expect(raw('bob')).toMatchObject({ currency: 621.7, master: '', value: 114 })
+    expect(text(redeem)).toContain('成功以138.6金币买回了自己！')
+    expect(text(redeem)).toContain('92.4金币归爱丽丝（现在拥有1872.4金币），46.2金币进了群奖池')
+    expect(raw('alice')?.currency).toBe(1872.4)
+    expect(raw('bob')).toMatchObject({ currency: 631.4, master: '', value: 114 })
     expect(raw('child')?.master).toBe('')
-    expect(await fund()).toBe(56.1)
+    expect(await fund()).toBe(66.2)
     expect(redeemRows).toBe(3)
   })
 
@@ -627,19 +629,25 @@ describe('买卖', () => {
     expect(rows).toBe(3) // 买方、被买的人、奖池
   })
 
-  it('从别人手里买走：全款给原主人，被买的人额外得十分之一', async () => {
+  it('有主的奴隶不能直接买：提示求购 / 强买；强制购买全款给原主人', async () => {
     await give('alice', 1000, '爱丽丝')
     await give('carol', 1000, '卡罗尔')
     await give('bob', 0, '鲍勃')
     await cmd('购买奴隶', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
-    const [stolen, rows] = await run('购买奴隶', '', { id: 'carol', name: '卡罗尔', at: [{ id: 'bob', name: '鲍勃' }] })
-    expect(text(stolen)).toContain('成功从爱丽丝那里购买了鲍勃！花费了95.00金币（手续费9.50进群奖池），还剩895.50金币')
-    expect(text(stolen)).toContain('爱丽丝获得了95.00金币，现在拥有985.00金币')
-    expect(text(stolen)).toContain('鲍勃额外获得了9.50金币，现在拥有109.50金币')
-    expect(await player('bob')).toMatchObject({ master: 'carol', currency: 100 + 9.5, value: 90.25 })
-    expect((await player('alice')).currency).toBe(1000 - 110 + 95)
-    expect((await player('carol')).currency).toBe(1000 - 95 - 9.5)
-    expect(await fund()).toBe(10 + 9.5)
+    const [blocked, blockedRows] = await run('购买奴隶', '', { id: 'carol', name: '卡罗尔', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(blocked)).toContain('对方已经有主人了')
+    expect(text(blocked)).toContain('/请求购买')
+    expect(text(blocked)).toContain('/强制购买')
+    expect(blockedRows).toBe(0)
+
+    const [stolen, rows] = await run('强制购买', '', { id: 'carol', name: '卡罗尔', at: [{ id: 'bob', name: '鲍勃' }] })
+    expect(text(stolen)).toContain('强制买下了鲍勃！花费了190.00金币（手续费19.00进群奖池），还剩791.00金币')
+    expect(text(stolen)).toContain('爱丽丝获得了190.00金币，现在拥有1080.00金币')
+    expect(text(stolen)).toContain('鲍勃额外获得了19.00金币，现在拥有119.00金币')
+    expect(await player('bob')).toMatchObject({ master: 'carol', currency: 100 + 19, value: 90.25 })
+    expect((await player('alice')).currency).toBe(1000 - 110 + 190)
+    expect((await player('carol')).currency).toBe(1000 - 190 - 19)
+    expect(await fund()).toBe(10 + 19)
     expect(rows).toBe(4) // 买方、被买的人、原主人、奖池
   })
 
@@ -708,7 +716,7 @@ describe('买卖', () => {
     expect(lines[0]).toBe('✨ 奴隶市场 ✨')
     expect(lines[1]).toBe('编号按基础身价从高到低排 · 显示当前身价，按购买时的当前身价结算')
     expect(lines[2]).toBe('另付 20% 手续费进群奖池 · ⚠贫困线的人不能购买奴隶')
-    expect(lines.at(-1)).toBe('按编号购买：/购买奴隶 编号；也可 /购买奴隶 @群友')
+    expect(lines.at(-1)).toBe('自由身：/购买奴隶 @群友 或 编号；有主的：/请求购买 编号 价格，或 /强制购买 编号')
     const entries = lines.slice(3, -1)
     expect(entries).toHaveLength(5)
     expect(entries[0]).toMatch(/^1\. 爱丽丝\s+💰100 \(0\)\s+👑自由身$/)
@@ -818,8 +826,309 @@ describe('买卖', () => {
     }
     const list = text(await cmd('我的奴隶'))
     expect(list).toMatch(/1\. S1[\s\S]*2\. S2/)
-    expect(text(await cmd('放生奴隶', '2'))).toBe('成功放生了S2')
+    expect(text(await cmd('放生奴隶', '2'))).toBe('成功放生了S2，按实时身价的 50% 返还了你 47.50 金币')
     expect((await player('s2')).master).toBe('')
+    expect((await player('alice')).currency).toBe(10000 - 110 - 110 + 47.5)
+  })
+})
+
+describe('拍卖与求购', () => {
+  beforeEach(() => {
+    // 固定价用例：实时身价就是基础身价，贫困线不干扰交易。
+    config.balance_value_slope = 0
+    config.master_value_penalty = 0
+    config.direct_slave_value_bonus = 0
+    config.poverty_count = 0
+  })
+
+  async function setupTrade() {
+    await give('seller', 1000, '卖家')
+    await give('slave1', 0, '奴隶', { master: 'seller' })
+    await give('buyer', 1000, '买家')
+    await give('buyer2', 1000, '买家2')
+  }
+
+  /** 用能拿到 ctx 的方式跑命令：主动消息要检查 ctx.api.sendMessage 的调用 */
+  async function cmdApi(command: string, args = '', who: Who = { id: 'alice', name: '爱丽丝' }) {
+    const session = createMockSession(sessionOf(command, args, who))
+    const ctx = createMockContext(plugin, { db, config, services })
+    const send = vi.spyOn(ctx.api, 'sendMessage')
+    await invoke(command, args, session, ctx)
+    return { session, send }
+  }
+
+  const listCard = async () => keyboardReply(await cmd('拍卖奴隶', '1 150', { id: 'seller', name: '卖家' }))
+
+  it('拍卖挂价受区间限制；按钮成交后钱、手续费、主仆关系和身价都对', async () => {
+    await setupTrade()
+    let [s, rows] = await run('拍卖奴隶', '1 49', { id: 'seller', name: '卖家' })
+    expect(text(s)).toContain('挂价要在 50~200 金币之间')
+    expect(rows).toBe(0)
+    ;[s, rows] = await run('拍卖奴隶', '1 201', { id: 'seller', name: '卖家' })
+    expect(text(s)).toContain('挂价要在 50~200 金币之间')
+    expect(rows).toBe(0)
+    ;[s, rows] = await run('拍卖奴隶', '1 150', { id: 'seller', name: '卖家' })
+    expect(rows).toBe(1)
+
+    const card = keyboardReply(s)
+    expect(card.content).toContain('拍卖 · 卖家 的 奴隶')
+    expect(card.content).toContain('挂价 150.00 金币')
+    expect(card.buttons[0]![0]!.render_data.label).toBe('购买')
+    const data = card.buttons[0]![0]!.action.data!
+    const click = await press(data, { id: 'buyer', buttonId: 'slave_trade_1' })
+    expect(text(click.session)).toContain('成功从卖家的拍卖买下了奴隶！')
+    expect(await player('slave1')).toMatchObject({ master: 'buyer', value: 95, currency: 15 })
+    expect((await player('buyer')).currency).toBe(1000 - 150 - 15)
+    expect((await player('seller')).currency).toBe(1150)
+    expect(await fund()).toBe(15)
+
+    // 同一张卡片再点一次：拍卖已经清掉
+    const again = await press(data, { id: 'buyer', buttonId: 'slave_trade_1' })
+    expect(text(again.session)).toContain('已经结束或不存在')
+  })
+
+  it('拍卖卡片：卖家不能买自己的，不能移到别的群点，过期也不能点', async () => {
+    await setupTrade()
+    const { buttons } = await listCard()
+    const data = buttons[0]![0]!.action.data!
+    expect(text((await press(data, { id: 'seller', buttonId: 'slave_trade_1' })).session)).toBe('不能买自己挂的拍卖')
+    const wrongGroup = await press(data, { id: 'buyer', buttonId: 'slave_trade_1', targetId: 'OTHER' })
+    expect(wrongGroup.code).toBe(4)
+    vi.setSystemTime(WED + 6 * 60 * 1000)
+    expect(text((await press(data, { id: 'buyer', buttonId: 'slave_trade_1' })).session)).toContain('已经过期')
+    expect(text(await cmd('取消拍卖', '1', { id: 'seller', name: '卖家' }))).toBe('这个奴隶的拍卖已经过期了，已清理')
+  })
+
+  it('拍卖列表和打字购买；卖家可以撤拍', async () => {
+    await setupTrade()
+    await cmd('拍卖奴隶', '1 120', { id: 'seller', name: '卖家' })
+    const list = text(await cmd('拍卖列表', '', { id: 'buyer' }))
+    expect(list).toContain('🔨 在售拍卖')
+    expect(list).toContain('挂价 120.00 金币')
+
+    const market = text(await cmd('奴隶市场'))
+    const line = market.split('\n').find((l) => /^\d+\. 奴隶\s/.test(l))!
+    const no = /^(\d+)\./.exec(line)![1]
+    expect(text(await cmd('拍卖购买', no, { id: 'buyer' }))).toContain('成功从卖家的拍卖买下了奴隶')
+    expect((await player('slave1')).master).toBe('buyer')
+
+    await give('slave2', 0, '奴隶2', { master: 'seller' })
+    await cmd('拍卖奴隶', '150', { id: 'seller', name: '卖家', at: [{ id: 'slave2', name: '奴隶2' }] })
+    // 挂拍用 @ 时价格还是第一个数字
+    expect(text(await cmd('取消拍卖', '', { id: 'seller', at: [{ id: 'slave2', name: '奴隶2' }] }))).toBe('取消了奴隶2的拍卖')
+    expect(text(await cmd('拍卖列表', '', { id: 'buyer' }))).toBe('现在没有在售的拍卖。发 /拍卖奴隶 序号 价格 挂一个吧')
+  })
+
+  it('请求购买：低于下限拒绝；有效请求冻结价格 + 手续费并主动通知主人', async () => {
+    await setupTrade()
+    const [low, lowRows] = await run('请求购买', '49', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect(text(low)).toContain('出价太低了：至少 50 金币')
+    expect(lowRows).toBe(0)
+
+    const { session, send } = await cmdApi('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect(text(session)).toContain('已向卖家发出求购')
+    expect(text(session)).toContain('已冻结 66.00 金币')
+    expect((await player('buyer')).currency).toBe(934)
+    expect((await player('buyer')).data.escrow).toMatchObject({ target: 'slave1', amount: 66 })
+    expect((await player('slave1')).data.offers).toHaveLength(1)
+    expect(send).toHaveBeenCalledTimes(1)
+    const [target, message] = send.mock.calls[0]!
+    expect(target).toEqual({ scene: 'group', id: G })
+    const notice = message as { markdown: { content: string }; keyboard: { content: { rows: Array<{ buttons: Array<{ render_data: { label: string } }> }> } } }
+    expect(notice.markdown.content).toContain('<@seller>')
+    expect(notice.markdown.content).toContain('出价 60.00 金币')
+    expect(notice.keyboard.content.rows[0]!.buttons.map((b) => b.render_data.label)).toEqual(['接受', '拒绝'])
+  })
+
+  it('主人接受求购：钱给主人、手续费进奖池、其他买家的冻结退回', async () => {
+    await setupTrade()
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    await cmd('请求购买', '70', { id: 'buyer2', name: '买家2', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect((await player('buyer2')).currency).toBe(923)
+
+    const card = keyboardReply(await cmd('购买请求', '', { id: 'seller', name: '卖家' }))
+    expect(card.content).toContain('买家 出价 60.00')
+    expect(card.content).toContain('买家2 出价 70.00')
+    const acceptData = card.buttons[0]![0]!.action.data!
+    // 只有主人能点；别的买家点同一张卡会被拒
+    expect(text((await press(acceptData, { id: 'buyer2', buttonId: 'slave_trade_1' })).session)).toBe('这条求购只能由主人处理')
+    const accepted = await press(acceptData, { id: 'seller', buttonId: 'slave_trade_1' })
+    expect(text(accepted.session)).toContain('已接受买家的求购')
+    expect((await player('seller')).currency).toBe(1060)
+    expect((await player('buyer')).currency).toBe(934)
+    expect((await player('buyer')).data.escrow).toBeUndefined()
+    expect((await player('buyer2')).currency).toBe(1000)
+    expect((await player('buyer2')).data.escrow).toBeUndefined()
+    expect(await player('slave1')).toMatchObject({ master: 'buyer', value: 95, currency: 6 })
+    expect((await player('slave1')).data.offers).toBeUndefined()
+    expect(await fund()).toBe(6)
+  })
+
+  it('求购拒绝和主动取消都会退回冻结', async () => {
+    await setupTrade()
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    const card = keyboardReply(await cmd('购买请求', '', { id: 'seller', name: '卖家' }))
+    const rejectData = card.buttons[0]![1]!.action.data!
+    expect(text((await press(rejectData, { id: 'seller', buttonId: 'slave_trade_2' })).session)).toContain('已拒绝买家的求购，退回 66.00 金币')
+    expect((await player('buyer')).currency).toBe(1000)
+    expect((await player('buyer')).data.escrow).toBeUndefined()
+    expect((await player('slave1')).data.offers).toBeUndefined()
+
+    vi.setSystemTime(WED + HOUR)
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect(text(await cmd('取消请求', '', { id: 'buyer' }))).toBe('已取消求购，退回 66.00 金币')
+    expect((await player('buyer')).currency).toBe(1000)
+    expect((await player('buyer')).data.escrow).toBeUndefined()
+  })
+
+  it('求购过期：买家下次操作退回冻结，主人接受旧按钮失败', async () => {
+    await setupTrade()
+    const { send } = await cmdApi('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    const message = send.mock.calls[0]![1] as {
+      keyboard: { content: { rows: Array<{ buttons: Array<{ action: { data: string } }> }> } }
+    }
+    const acceptData = message.keyboard.content.rows[0]!.buttons[0]!.action.data
+
+    vi.setSystemTime(WED + 6 * 60 * 1000)
+    expect(text(await cmd('银行信息', '', { id: 'buyer' }))).toContain('当前余额：1000金币')
+    expect((await player('buyer')).data.escrow).toBeUndefined()
+    expect(text((await press(acceptData, { id: 'seller', buttonId: 'slave_trade_1' })).session)).toContain('已经过期')
+  })
+
+  it('主动消息发不出去时，求购照样挂起，提示用 /购买请求', async () => {
+    await setupTrade()
+    const session = createMockSession(sessionOf('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] }))
+    const ctx = createMockContext(plugin, { db, config, services })
+    vi.spyOn(ctx.api, 'sendMessage').mockResolvedValue({ ok: false, status: 0, error: '无权限', raw: null })
+    await invoke('请求购买', '60', session, ctx)
+    expect(text(session)).toContain('没能主动通知主人')
+    expect(text(session)).toContain('已冻结 66.00 金币')
+    expect((await player('slave1')).data.offers).toHaveLength(1)
+  })
+
+  it('强制购买：按实时身价倍数成交，清掉求购并退款，和购买共用冷却', async () => {
+    await setupTrade()
+    await give('slave2', 0, '奴隶2', { master: 'seller' })
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    const [forced, rows] = await run('强制购买', '', { id: 'buyer2', name: '买家2', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect(text(forced)).toContain('强制买下了奴隶！花费了200.00金币（手续费20.00进群奖池），还剩780.00金币')
+    expect((await player('slave1')).master).toBe('buyer2')
+    expect((await player('seller')).currency).toBe(1200)
+    expect((await player('buyer')).currency).toBe(1000)
+    expect((await player('buyer')).data.escrow).toBeUndefined()
+    expect((await player('slave1')).data.offers).toBeUndefined()
+    expect(await fund()).toBe(20)
+    expect(rows).toBe(5) // 买家2、奴隶、卖家、被退款的买家、奖池
+
+    expect(text(await cmd('强制购买', '', { id: 'buyer2', name: '买家2', at: [{ id: 'slave1' }] }))).toContain('你已经是他的主人了')
+    expect(text(await cmd('强制购买', '', { id: 'buyer2', name: '买家2', at: [{ id: 'slave2' }] }))).toContain('购买冷却中')
+  })
+
+  it('强制购买会清掉正在进行的拍卖', async () => {
+    await setupTrade()
+    await cmd('拍卖奴隶', '1 150', { id: 'seller', name: '卖家' })
+    expect(text(await cmd('拍卖列表', '', { id: 'buyer' }))).toContain('挂价 150.00 金币')
+    expect(text(await cmd('强制购买', '', { id: 'buyer', at: [{ id: 'slave1', name: '奴隶' }] }))).toContain('强制买下了奴隶')
+    expect(text(await cmd('拍卖列表', '', { id: 'buyer' }))).toBe('现在没有在售的拍卖。发 /拍卖奴隶 序号 价格 挂一个吧')
+  })
+
+  it('拍卖中的奴隶不能放生；放生返还实时身价的一半', async () => {
+    await setupTrade()
+    await cmd('拍卖奴隶', '1 150', { id: 'seller', name: '卖家' })
+    expect(text(await cmd('放生奴隶', '1', { id: 'seller' }))).toContain('正在拍卖')
+    await cmd('取消拍卖', '1', { id: 'seller' })
+    expect(text(await cmd('放生奴隶', '1', { id: 'seller' }))).toBe('成功放生了奴隶，按实时身价的 50% 返还了你 50.00 金币')
+    expect((await player('seller')).currency).toBe(1050)
+    expect((await player('slave1')).master).toBe('')
+  })
+
+  it('放生会退回待处理求购的冻结', async () => {
+    await setupTrade()
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect((await player('buyer')).currency).toBe(934)
+    expect(text(await cmd('放生奴隶', '1', { id: 'seller' }))).toBe('成功放生了奴隶，按实时身价的 50% 返还了你 50.00 金币')
+    expect((await player('buyer')).currency).toBe(1000)
+    expect((await player('buyer')).data.escrow).toBeUndefined()
+    expect((await player('slave1')).master).toBe('')
+    expect((await player('slave1')).data.offers).toBeUndefined()
+  })
+
+  it('买家自己挂着求购时强制买下同一奴隶：钱照扣，不能白拿', async () => {
+    await setupTrade()
+    config.purchase_cooldown = 0
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect((await player('buyer')).currency).toBe(934)
+    expect((await player('buyer')).data.escrow).toBeDefined()
+
+    const [forced, rows] = await run('强制购买', '', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect(text(forced)).toContain('强制买下了奴隶！花费了200.00金币（手续费20.00进群奖池），还剩780.00金币')
+    expect((await player('buyer')).currency).toBe(780)
+    expect((await player('buyer')).data.escrow).toBeUndefined()
+    expect((await player('seller')).currency).toBe(1200)
+    expect(await player('slave1')).toMatchObject({ master: 'buyer', currency: 20, value: 95 })
+    expect((await player('slave1')).data.offers).toBeUndefined()
+    expect(await fund()).toBe(20)
+    expect(rows).toBe(4)
+  })
+
+  it('求购等待期间买家跌进贫困线：主人不能接受，冻结还在', async () => {
+    config.poverty_count = 1
+    config.master_value_penalty = 8
+    await give('seller', 1000, '卖家')
+    await give('slave1', 0, '奴隶', { master: 'seller', value: 120 })
+    await give('buyer', 1000, '买家')
+    await give('low', 0, '低保', { value: 95 })
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect((await player('buyer')).currency).toBe(934)
+
+    // 5 分钟内买家被买成奴隶，实时身价 100→92，低于 95 的贫困线门槛
+    await give('buyer', 934, '买家', { master: 'seller' })
+    const card = keyboardReply(await cmd('购买请求', '', { id: 'seller', name: '卖家' }))
+    const acceptData = card.buttons[0]![0]!.action.data!
+    expect(text((await press(acceptData, { id: 'seller', buttonId: 'slave_trade_1' })).session)).toContain('买家现在在贫困线')
+    expect((await player('buyer')).currency).toBe(934)
+    expect((await player('buyer')).data.escrow).toBeDefined()
+    expect((await player('slave1')).master).toBe('seller')
+    expect((await player('seller')).currency).toBe(1000)
+    expect(await fund()).toBe(0)
+  })
+
+  it('自己有一笔冻结中的求购时不能赎身', async () => {
+    await give('master', 1000, '主人')
+    await give('seller', 1000, '卖家')
+    await give('buyer', 1000, '买家', { master: 'master' })
+    await give('slave1', 0, '奴隶', { master: 'seller' })
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect((await player('buyer')).data.escrow).toBeDefined()
+    expect(text(await cmd('赎身', '', { id: 'buyer', name: '买家' }))).toContain('冻结中的求购')
+    expect((await player('buyer')).master).toBe('master')
+  })
+
+  it('求购冻结不算花掉：实时身价按冻结前的余额算', async () => {
+    config.balance_value_slope = 0.02
+    await give('seller', 1000, '卖家')
+    await give('slave1', 0, '奴隶', { master: 'seller' })
+    await give('buyer', 500, '买家')
+    expect(text(await cmd('银行信息', '', { id: 'buyer' }))).toContain('当前身价：100金币')
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶' }] })
+    expect((await player('buyer')).currency).toBe(434)
+    // 冻结的 66 还是买家的钱，实时身价不该掉到 98.68
+    expect(text(await cmd('银行信息', '', { id: 'buyer' }))).toContain('当前身价：100金币')
+  })
+
+  it('拍卖 / 求购 / 强买 / 放生的数值都跟着面板配置走', async () => {
+    config.auction_min_ratio = 0.3
+    config.auction_max_ratio = 1.5
+    config.request_min_ratio = 0.4
+    config.force_buy_ratio = 3
+    config.release_refund_rate = 0.4
+    await setupTrade()
+    await give('slave2', 0, '奴隶2', { master: 'seller' })
+
+    expect(text(await cmd('拍卖奴隶', '1 151', { id: 'seller', name: '卖家' }))).toContain('挂价要在 30~150 金币之间')
+    expect(text(await cmd('请求购买', '39', { id: 'buyer', at: [{ id: 'slave1' }] }))).toContain('出价太低了：至少 40 金币')
+    expect(text(await cmd('放生奴隶', '', { id: 'seller', at: [{ id: 'slave2' }] }))).toContain('按实时身价的 40% 返还了你 40.00 金币')
+    expect(text(await cmd('强制购买', '', { id: 'buyer', at: [{ id: 'slave1' }] }))).toContain('花费了300.00金币')
   })
 })
 

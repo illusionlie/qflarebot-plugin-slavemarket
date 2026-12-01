@@ -32,8 +32,28 @@ function rules(cfg: Config): HelpGroup {
     },
     {
       emoji: '🛒',
-      command: '购买',
-      desc: `价格 = 对方在本次交易扣款前的实时身价，另付 ${pct(cfg.purchase_tax_rate)} 手续费进群奖池；被买的人基础身价${cfg.purchase_value_change < 0 ? '下降' : '上涨'} ${pct(Math.abs(cfg.purchase_value_change))}`,
+      command: '购买自由身',
+      desc: `只能直接买没有主人的人：价格 = 对方在本次交易扣款前的实时身价，另付 ${pct(cfg.purchase_tax_rate)} 手续费进群奖池；被买的人基础身价${cfg.purchase_value_change < 0 ? '下降' : '上涨'} ${pct(Math.abs(cfg.purchase_value_change))}。有主的人请走求购或强制购买`,
+    },
+    {
+      emoji: '🏷️',
+      command: '拍卖',
+      desc: `主人给自己的奴隶挂价，价格在实时身价的 ${pct(cfg.auction_min_ratio)}~${pct(cfg.auction_max_ratio)} 之间；全群可以点按钮按挂价买下，${everyText(cfg.auction_ttl)}内没人点就作废。成交另付 ${pct(cfg.purchase_tax_rate)} 手续费，被买的人基础身价${cfg.purchase_value_change < 0 ? '下降' : '上涨'} ${pct(Math.abs(cfg.purchase_value_change))}`,
+    },
+    {
+      emoji: '📨',
+      command: '请求购买',
+      desc: `向主人出价，不低于实时身价的 ${pct(cfg.request_min_ratio)}，不设上限；出价时先冻结价格 + 手续费，主人在 ${everyText(cfg.request_ttl)}内点接受才成交，拒绝或过期自动退回`,
+    },
+    {
+      emoji: '💪',
+      command: '强制购买',
+      desc: `不看主人同不同意，按实时身价的 ${pct(cfg.force_buy_ratio)} 直接买断，另付 ${pct(cfg.purchase_tax_rate)} 手续费；和别的购买共用冷却`,
+    },
+    {
+      emoji: '🕊️',
+      command: '放生',
+      desc: `放走自己的奴隶，解除主仆关系，并按奴隶当时的实时身价返还 ${pct(cfg.release_refund_rate)} 给主人；贫困线跑路不返还`,
     },
     {
       emoji: '🔓',
@@ -70,7 +90,7 @@ function rules(cfg: Config): HelpGroup {
     {
       emoji: '🎁',
       command: '群奖池',
-      desc: `购买手续费、赎身溢价、转账手续费、抢劫失败的罚金、${
+      desc: `购买、拍卖、请求购买、强制购买的手续费、赎身溢价、转账手续费、抢劫失败的罚金、${
         cfg.roulette_tax_rate > 0 ? '轮盘赢钱的抽成、' : ''
       }决斗参赛费里没作为奖励发回的部分都进群奖池。换期时按当时实时身价榜前三 ${pct(cfg.fund_payout_top1)} / ${pct(cfg.fund_payout_top2)} / ${pct(cfg.fund_payout_top3)} 发放，发 /领取利息 领取`,
     },
@@ -92,7 +112,7 @@ const COMMANDS: HelpGroup[] = [
     title: '基础功能',
     items: [
       { emoji: '📊', command: '/奴隶市场', desc: '查看玩家的实时身价和主人；市场编号仍按基础身价排列', example: '/奴隶市场' },
-      { emoji: '🛒', command: '/购买奴隶 @群友 或 市场编号', desc: '按实时身价购买，另付手续费进群奖池', example: '/购买奴隶 @小明 或 /购买奴隶 3' },
+      { emoji: '🛒', command: '/购买奴隶 @群友 或 市场编号', desc: '购买自由身，另付手续费进群奖池；有主的奴隶请用 /请求购买 或 /强制购买', example: '/购买奴隶 @小明 或 /购买奴隶 3' },
       { emoji: '🔍', command: '/我的奴隶', desc: '查看自己的金币、基础身价、实时身价、银行和奴隶信息（带序号）', example: '/我的奴隶' },
       { emoji: '👨‍💻', command: '/打工', desc: '赚金币并涨基础身价；有奴隶派奴隶去，收入和奴隶分成', example: '/打工' },
       { emoji: '🦹', command: '/抢劫 [@群友]', desc: '抢别人的金币，不 @ 就随机挑一个；自己的主人也能抢，赃款打折', example: '/抢劫 或 /抢劫 @小明' },
@@ -102,7 +122,21 @@ const COMMANDS: HelpGroup[] = [
     title: '奴隶管理',
     items: [
       { emoji: '💰', command: '/赎身', desc: '按扣款前的实时身价加溢价买回自己，赎身后基础身价上涨，多付的进群奖池', example: '/赎身' },
-      { emoji: '🕊️', command: '/放生奴隶 序号 或 @群友', desc: '放生指定的奴隶，解除其主仆关系', example: '/放生奴隶 1' },
+      { emoji: '🕊️', command: '/放生奴隶 序号 或 @群友', desc: '放生指定的奴隶，解除其主仆关系，并返还一部分实时身价', example: '/放生奴隶 1' },
+    ],
+  },
+  {
+    title: '交易与拍卖',
+    items: [
+      { emoji: '🏷️', command: '/拍卖奴隶 序号 价格', desc: '把自己的奴隶挂上拍卖，价格须在实时身价的区间内；全群可以点按钮按挂价买下', example: '/拍卖奴隶 1 200' },
+      { emoji: '🔨', command: '/拍卖列表', desc: '查看在售拍卖（带市场编号）', example: '/拍卖列表' },
+      { emoji: '🔨', command: '/拍卖购买 市场编号 或 @群友', desc: '按挂价买下拍卖中的奴隶；按钮发不出来时的打字路径', example: '/拍卖购买 3' },
+      { emoji: '↩️', command: '/取消拍卖 我的奴隶序号', desc: '撤下自己的拍卖', example: '/取消拍卖 1' },
+      { emoji: '📨', command: '/请求购买 @群友 价格', desc: '向主人出价求购，立即冻结价格 + 手续费；价格不能低于实时身价的区间下限', example: '/请求购买 @小明 200' },
+      { emoji: '📥', command: '/购买请求', desc: '查看别人对你名下奴隶的求购，点接受/拒绝按钮处理', example: '/购买请求' },
+      { emoji: '✅', command: '/处理请求 接受|拒绝 @买家', desc: '按钮发不出来时，打字处理某位买家的求购', example: '/处理请求 接受 @小明' },
+      { emoji: '🛑', command: '/取消请求', desc: '取消自己的求购并退回冻结', example: '/取消请求' },
+      { emoji: '💪', command: '/强制购买 @群友 或 市场编号', desc: '按实时身价的倍数（面板可调）直接买断，无需主人同意，共用购买冷却', example: '/强制购买 @小明' },
     ],
   },
   {

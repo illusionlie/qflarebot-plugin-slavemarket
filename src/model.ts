@@ -22,6 +22,31 @@ export interface Bank {
   accrued: number
 }
 
+/** 挂在奴隶行上的拍卖：卖家挂价，到期作废。不是竞价 */
+export interface Auction {
+  price: number
+  /** 过期时刻（毫秒） */
+  endsAt: number
+  /** 挂出时的主人，成交前再核一次 */
+  seller: string
+}
+
+/** 挂在奴隶行上的求购。一个奴隶最多留 5 条，买家各自冻结自己的钱 */
+export interface Offer {
+  buyer: string
+  price: number
+  /** 买家冻结的总额：价格 + 手续费，退款时原样退回 */
+  amount: number
+  endsAt: number
+}
+
+/** 挂在买家行上的冻结：求购期间扣住的钱，拒绝/取消/过期退回 */
+export interface Escrow {
+  target: string
+  amount: number
+  endsAt: number
+}
+
 /** 不需要拿来查询、排序的字段都放这一个 JSON 里：一行只算一次写入 */
 export interface PlayerData {
   /** 下次能打工的时刻（上游 lastWorkingTime 存的就是下次可用时间） */
@@ -50,6 +75,12 @@ export interface PlayerData {
   /** 作为奴隶的排位分 */
   rank?: { score: number; matches: number }
   battle?: { wins: number; losses: number }
+  /** 作为奴隶被挂上拍卖（卖家自己定价） */
+  auction?: Auction
+  /** 作为奴隶收到的求购 */
+  offers?: Offer[]
+  /** 作为买家为某笔求购冻结的钱 */
+  escrow?: Escrow
 }
 
 export interface Player {
@@ -129,14 +160,41 @@ export function clampValue(v: number, cfg: Config): number {
   return Math.max(cfg.min_value, round2(v))
 }
 
+/** 还在有效期内的拍卖；过期的不算，也不为了清理旧值单独写库 */
+export function activeAuction(p: Pick<Player, 'data'>, now: number): Auction | undefined {
+  const auction = p.data.auction
+  return auction && auction.endsAt > now ? auction : undefined
+}
+
+/** 还在有效期内的求购，按到期时间从早到晚 */
+export function activeOffers(p: Pick<Player, 'data'>, now: number): Offer[] {
+  return (p.data.offers ?? []).filter((o) => o.endsAt > now).sort((a, b) => a.endsAt - b.endsAt)
+}
+
+/** 所有权变化时清掉交易状态，避免旧拍卖、旧求购跟着人走 */
+export function clearTradeState(p: Pick<Player, 'data'>): void {
+  delete p.data.auction
+  delete p.data.offers
+}
+
+/** 求购冻结的总额：价格 + 手续费，拒绝/取消/过期时原样退回 */
+export function escrowAmount(price: number, cfg: Config): number {
+  return round2(price + round2(price * cfg.purchase_tax_rate))
+}
+
 export function directValueEnabled(cfg: Config): boolean {
   return cfg.direct_slave_value_bonus > 0 && cfg.direct_slave_value_cap > 0
 }
 
 /** 余额和当期主仆关系只影响实时身价，不写回基础身价。 */
-export function liveValue(p: Pick<Player, 'value' | 'currency' | 'master' | 'directCount'>, cfg: Config): number {
+export function liveValue(
+  p: Pick<Player, 'value' | 'currency' | 'master' | 'directCount'> & { data?: PlayerData },
+  cfg: Config,
+): number {
   const { balance_value_threshold: threshold, balance_value_slope: slope, balance_value_cap: cap } = cfg
-  const delta = (p.currency - threshold) * slope
+  // 冻结的求购钱还是买家的，只是暂时不能动；别让它把实时身价压低、把人挤进贫困线
+  const held = p.currency + (p.data?.escrow?.amount ?? 0)
+  const delta = (held - threshold) * slope
   const adjustment = slope > 0 && cap > 0 && !Number.isNaN(delta) ? Math.max(-cap, Math.min(cap, delta)) : 0
   const penalty = p.master && cfg.master_value_penalty > 0 ? cfg.master_value_penalty : 0
   const bonus = directValueEnabled(cfg) ? Math.min(p.directCount * cfg.direct_slave_value_bonus, cfg.direct_slave_value_cap) : 0
@@ -197,7 +255,8 @@ export function protectOf(bank: Bank, cfg: Config): number {
 export function touchBank(p: Player, cfg: Config, now: number): void {
   const bank = bankOf(p, cfg, now)
   settleInterest(bank, cfg, now)
-  bank.interestBase = Math.max(0, Math.min(p.currency, bank.limit))
+  // 冻结的求购钱仍算持有的一部分，照常生息；不然冻结期间这笔利息会凭空少掉
+  bank.interestBase = Math.max(0, Math.min(p.currency + (p.data.escrow?.amount ?? 0), bank.limit))
   p.data.bank = bank
 }
 
@@ -234,6 +293,11 @@ export function randInt(a: number, b: number): number {
   const lo = Math.floor(Math.min(a, b))
   const hi = Math.floor(Math.max(a, b))
   return lo + Math.floor(Math.random() * (hi - lo + 1))
+}
+
+/** 金额能不能安全地写进 REAL / JSON：非负有限数，留出浮点余量 */
+export function safeMoney(n: number): boolean {
+  return Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER / 200
 }
 
 export function sample<T>(list: readonly T[]): T {

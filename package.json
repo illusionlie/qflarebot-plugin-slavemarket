@@ -1,6 +1,6 @@
 {
   "name": "qflarebot-plugin-slavemarket",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "QFlareBot 群聊文字游戏：奴隶市场（重构版，移植自 Yunzai 插件 Slave-Market）",
   "license": "MulanPSL-2.0",
   "type": "module",

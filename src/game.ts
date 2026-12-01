@@ -1,6 +1,7 @@
 import type { CommandInput, OutgoingMessage, PluginContext, ScopedDB, Session } from '@qqbot/sdk'
 import type { Config } from './config.js'
-import { type Player, defaultLiveValue, directValueEnabled, liveValue, nameOf, touchBank } from './model.js'
+import { refundOffers } from './escrow.js'
+import { type Player, clearTradeState, defaultLiveValue, directValueEnabled, liveValue, nameOf, round2, touchBank } from './model.js'
 import { type GroupState, type PlayerChecks, type PovertyWitness, addFund, isCurrentSeason, loadPlayers, loadPoor, loadSeason, loadSlaves, playerBatchSize, savePlayers } from './store.js'
 import { type Mentioned, mentionDiagnostics, mentionedUsers } from './targets.js'
 import { recapText } from './boards.js'
@@ -184,6 +185,8 @@ function createGame(session: Session, ctx: PluginContext<Config>, group: GroupSt
               for (const s of batch) {
                 s.master = ''
                 delete s.data.boughtAt
+                // 求购随跑路清掉；买家可以 /取消请求 提前退，或等过期自动退
+                clearTradeState(s)
               }
               // 同一轮判定放完；前几批自己的解绑不算冲突，人数只扣已成功写入的行。
               if (!(await saveCurrent(batch, povertyChecks(witness, witness.directCount - released, withDirectCounts)))) break
@@ -225,9 +228,16 @@ async function enforcePoverty(game: Game, out: OutgoingMessage[]): Promise<void>
       const currentOwner = (await game.loadValued([me.master])).get(me.master)!
       const witness = (await game.poorSetFor(currentOwner)).get(currentOwner.id)
       if (!witness) return { save: [], result: '' }
+      // 跑路时把别人挂在你身上的求购退掉，别让买家的冻结跟着一起失踪
+      const refunded = await refundOffers(game, me)
       me.master = ''
       delete me.data.boughtAt
-      return { save: [me], checks: povertyChecks(witness, witness.directCount, withCounts), result: nameOf(currentOwner) }
+      clearTradeState(me)
+      return {
+        save: [me, ...refunded],
+        checks: povertyChecks(witness, witness.directCount, withCounts),
+        result: nameOf(currentOwner),
+      }
     })
     if (master) out.push(`你的主人${master}身价在本群垫底，你趁机跑路了，现在是自由身`)
     // 解绑或重试可能改变自己的实时身价或排名，重新读取后再处理名下的人。
@@ -235,6 +245,23 @@ async function enforcePoverty(game: Game, out: OutgoingMessage[]): Promise<void>
   }
 
   await game.releasePoorSlaves(self, out)
+}
+
+/**
+ * 求购冻结到期就退回买家余额。不主动扫全群：只结算当前操作者自己的冻结，
+ * 其他买家的冻结等他们下次来玩时再退；主人接受时会再校验一次，过期的不算数
+ */
+async function settleEscrow(game: Game): Promise<void> {
+  const escrow = (await game.load([game.userId])).get(game.userId)?.data.escrow
+  if (!escrow || game.now <= escrow.endsAt) return
+  await game.mutate([game.userId], (players) => {
+    const me = players.get(game.userId)!
+    const pending = me.data.escrow
+    if (!pending || game.now <= pending.endsAt) return { save: [], result: undefined }
+    me.currency = round2(me.currency + pending.amount)
+    delete me.data.escrow
+    return { save: [me], result: undefined }
+  })
 }
 
 /**
@@ -254,6 +281,7 @@ export async function runGame(
     const { state, advanced } = await loadSeason(ctx.db, session.targetId, now, ctx.config)
     if (advanced) out.push(recapText(advanced))
     const game = createGame(session, ctx, state, now)
+    await settleEscrow(game)
     await enforcePoverty(game, out)
     const reply = await handler(game)
     if (Array.isArray(reply)) out.push(...reply)

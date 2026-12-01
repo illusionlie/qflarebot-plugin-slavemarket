@@ -1,6 +1,6 @@
 import { definePlugin } from '@qqbot/sdk'
 import { currentRanking, lastWeekBoard } from './boards.js'
-import { arenaDuel, bank, help, ranked, reset, rob, roulette, trade, training, work } from './commands/index.js'
+import { arenaDuel, auction, bank, help, ranked, request, reset, rob, roulette, trade, tradeButton, training, work } from './commands/index.js'
 import { type Config, configSchema, defaultConfig } from './config.js'
 import { play } from './game.js'
 import { initSchema, prune, removeMember } from './store.js'
@@ -11,8 +11,9 @@ export default definePlugin<Config>({
   // 没用到契约 2 的 ctx.db.batch()（奖池入账和玩家写回分两条语句），写 1 让 0.4 以前的机器人也能装（不写就是构建时 SDK 的版本）
   apiVersion: 1,
   displayName: '奴隶市场',
-  description: '群聊文字游戏：打工赚钱涨身价、买卖群友当奴隶、训练、决斗、排位赛、银行利息与防盗、群奖池、贫困线、轮盘，每周自动重置',
-  permissions: ['db'],
+  description: '群聊文字游戏：打工赚钱涨身价、拍卖与求购群友、训练、决斗、排位赛、银行利息与防盗、群奖池、贫困线、轮盘，每周自动重置',
+  // proactive 用来把求购卡片主动推给主人；没有这个权限时插件会自动回退到 /购买请求
+  permissions: ['db', 'proactive'],
   // 打工报告、排行榜、市场、帮助等出图；t2i 没装、停用或渲染失败时改发文字，所以是可选依赖。
   // 写成必需的话，t2i 一停用这里所有命令都会报错。老版本机器人把 optional 当成必需，t2i 是内置的，不受影响
   depends: { t2i: 'optional' },
@@ -35,7 +36,7 @@ export default definePlugin<Config>({
     购买奴隶: {
       aliases: ['购买群友'],
       usage: '/购买奴隶 @群友 或 /购买奴隶 市场编号',
-      description: '收手续费，被买者身价下降',
+      description: '买自由身；有主的走求购或强买',
       handler: play((g, { args }) => trade.purchase(g, targetTokens(g.session, args))),
     },
     我的奴隶: {
@@ -51,8 +52,56 @@ export default definePlugin<Config>({
     放生奴隶: {
       aliases: ['放生群友'],
       usage: '/放生奴隶 序号 或 /放生奴隶 @群友',
-      description: '放走自己的奴隶',
+      description: '放走奴隶，返还部分实时身价',
       handler: play((g, { args }) => trade.release(g, targetTokens(g.session, args))),
+    },
+    拍卖奴隶: {
+      aliases: ['挂拍'],
+      usage: '/拍卖奴隶 我的奴隶序号 价格（或 @群友 价格）',
+      description: '给自己的奴隶挂价拍卖，按钮成交',
+      handler: play((g, { args }) => auction.listAuction(g, targetTokens(g.session, args))),
+    },
+    拍卖列表: {
+      aliases: ['拍卖市场'],
+      usage: '/拍卖列表',
+      description: '看在售拍卖，可点按钮或打字购买',
+      handler: play((g) => auction.auctionList(g)),
+    },
+    拍卖购买: {
+      aliases: ['购买拍卖'],
+      usage: '/拍卖购买 市场编号（或 @群友）',
+      description: '按挂价买下拍卖中的奴隶',
+      handler: play((g, { args }) => auction.auctionBuy(g, targetTokens(g.session, args))),
+    },
+    取消拍卖: {
+      usage: '/取消拍卖 我的奴隶序号（或 @群友）',
+      description: '撤下自己的拍卖',
+      handler: play((g, { args }) => auction.cancelAuction(g, targetTokens(g.session, args))),
+    },
+    请求购买: {
+      usage: '/请求购买 @群友 价格（或 市场编号 价格）',
+      description: '向主人出价求购，冻结金币等回复',
+      handler: play((g, { args }) => request.requestPurchase(g, targetTokens(g.session, args))),
+    },
+    购买请求: {
+      aliases: ['求购列表'],
+      description: '查看别人对你名下奴隶的求购',
+      handler: play((g) => request.pendingRequests(g)),
+    },
+    处理请求: {
+      aliases: ['处理求购'],
+      usage: '/处理请求 接受|拒绝 @买家',
+      description: '接受或拒绝一笔求购',
+      handler: play((g, { args }) => request.handleRequest(g, args)),
+    },
+    取消请求: {
+      description: '取消自己的求购并退回冻结',
+      handler: play((g) => request.cancelRequest(g)),
+    },
+    强制购买: {
+      usage: '/强制购买 @群友 或 /强制购买 市场编号',
+      description: '按实时身价的倍数强制买断',
+      handler: play((g, { args }) => trade.forceBuy(g, targetTokens(g.session, args))),
     },
     赎身: {
       description: '花身价加溢价赎身，溢价进群奖池',
@@ -122,6 +171,7 @@ export default definePlugin<Config>({
   buttons: {
     slave_reset: (input) => reset.resetButton(input),
     ...roulette.buttons,
+    ...tradeButton.buttons,
   },
 
   events: {

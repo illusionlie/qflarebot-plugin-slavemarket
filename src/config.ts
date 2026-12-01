@@ -50,6 +50,21 @@ export interface Config {
   /** 被买者身价 × (1 + 这个比例)，负数是下降 */
   purchase_value_change: number
 
+  /** 拍卖挂价下限：价格 ≥ 实时身价 × 这个比例 */
+  auction_min_ratio: number
+  /** 拍卖挂价上限：价格 ≤ 实时身价 × 这个比例 */
+  auction_max_ratio: number
+  /** 拍卖卡片有效期（秒），到期没人点就作废 */
+  auction_ttl: number
+  /** 请求购买出价下限：价格 ≥ 实时身价 × 这个比例，不设上限 */
+  request_min_ratio: number
+  /** 求购冻结有效期（秒），到期自动退款 */
+  request_ttl: number
+  /** 强制购买价格 = 实时身价 × 这个倍数 */
+  force_buy_ratio: number
+  /** 放生返还 = 奴隶实时身价 × 这个比例，给主人 */
+  release_refund_rate: number
+
   /** 计息额度：余额里最多这么多钱生息，超出部分不计息（不限制持有） */
   bank_initial_limit: number
   bank_initial_level: number
@@ -185,6 +200,28 @@ export const configSchema = {
     purchase_cooldown: seconds('购买冷却', 3600),
     purchase_tax_rate: rate('购买手续费率（按身价，0-1）', 0.1, { description: '买方另付，进群奖池' }),
     purchase_value_change: num('被买者身价变化比例（负数下降）', -0.05, { minimum: -1 }),
+
+    auction_min_ratio: num('拍卖挂价下限（实时身价的倍数）', 0.5, {
+      minimum: 0.01,
+      description: '卖家挂价不能低于实时身价 × 这个数；挂出时校验一次',
+    }),
+    auction_max_ratio: num('拍卖挂价上限（实时身价的倍数）', 2, {
+      minimum: 0.01,
+      description: '卖家挂价不能高于实时身价 × 这个数；挂出时校验一次',
+    }),
+    auction_ttl: int('拍卖卡片有效期（秒）', 300, { minimum: 1 }),
+    request_min_ratio: num('请求购买出价下限（实时身价的倍数）', 0.5, {
+      minimum: 0.01,
+      description: '求购价不能低于实时身价 × 这个数，不设上限',
+    }),
+    request_ttl: int('求购冻结有效期（秒）', 300, { minimum: 1 }),
+    force_buy_ratio: num('强制购买价格倍数（按实时身价）', 2, {
+      minimum: 0.01,
+      description: '强制购买价格 = 实时身价 × 这个数，另付购买手续费',
+    }),
+    release_refund_rate: rate('放生返还比例（按奴隶实时身价，0-1）', 0.5, {
+      description: '放生时按奴隶当时的实时身价返还给主人；贫困线跑路不返还',
+    }),
 
     bank_initial_limit: int('银行初始计息额度', 1000, {
       minimum: 0,
