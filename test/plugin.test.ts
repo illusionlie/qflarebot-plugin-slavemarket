@@ -875,6 +875,8 @@ describe('拍卖与求购', () => {
     expect(card.content).toContain('挂价 150.00 金币')
     expect(card.buttons[0]![0]!.render_data.label).toBe('购买')
     const data = card.buttons[0]![0]!.action.data!
+    // QQ 的按钮 data 有长度上限，新加的字段别把载荷撑爆
+    expect(data.length).toBeLessThanOrEqual(64)
     const click = await press(data, { id: 'buyer', buttonId: 'slave_trade_1' })
     expect(text(click.session)).toContain('成功从卖家的拍卖买下了奴隶！')
     expect(await player('slave1')).toMatchObject({ master: 'buyer', value: 95, currency: 15 })
@@ -891,12 +893,21 @@ describe('拍卖与求购', () => {
     await setupTrade()
     const { buttons } = await listCard()
     const data = buttons[0]![0]!.action.data!
-    expect(text((await press(data, { id: 'seller', buttonId: 'slave_trade_1' })).session)).toBe('不能买自己挂的拍卖')
+    expect(text((await press(data, { id: 'seller', buttonId: 'slave_trade_1' })).session)).toBe('你已经是他的主人了')
     const wrongGroup = await press(data, { id: 'buyer', buttonId: 'slave_trade_1', targetId: 'OTHER' })
     expect(wrongGroup.code).toBe(4)
     vi.setSystemTime(WED + 6 * 60 * 1000)
     expect(text((await press(data, { id: 'buyer', buttonId: 'slave_trade_1' })).session)).toContain('已经过期')
     expect(text(await cmd('取消拍卖', '1', { id: 'seller', name: '卖家' }))).toBe('这个奴隶的拍卖已经过期了，已清理')
+  })
+
+  it('拍卖卡片发不出按键时退回文字并说明原因，拍卖照样生效', async () => {
+    await setupTrade()
+    const s = await cmdNoKeyboard('拍卖奴隶', '1 150', { id: 'seller', name: '卖家' })
+    expect(text(s)).toContain('按键没发出去')
+    expect(text(s)).toContain('没有 markdown 权限')
+    expect(text(s)).toContain('/拍卖购买')
+    expect((await player('slave1')).data.auction).toBeDefined()
   })
 
   it('拍卖列表和打字购买；卖家可以撤拍', async () => {
@@ -950,6 +961,7 @@ describe('拍卖与求购', () => {
     expect(card.content).toContain('买家 出价 60.00')
     expect(card.content).toContain('买家2 出价 70.00')
     const acceptData = card.buttons[0]![0]!.action.data!
+    expect(acceptData.length).toBeLessThanOrEqual(64)
     // 只有主人能点；别的买家点同一张卡会被拒
     expect(text((await press(acceptData, { id: 'buyer2', buttonId: 'slave_trade_1' })).session)).toBe('这条求购只能由主人处理')
     const accepted = await press(acceptData, { id: 'seller', buttonId: 'slave_trade_1' })
@@ -962,6 +974,26 @@ describe('拍卖与求购', () => {
     expect(await player('slave1')).toMatchObject({ master: 'buyer', value: 95, currency: 6 })
     expect((await player('slave1')).data.offers).toBeUndefined()
     expect(await fund()).toBe(6)
+  })
+
+  it('多个奴隶的求购卡片按各自奴隶的序号解析，不会点错', async () => {
+    await give('seller', 1000, '卖家')
+    await give('slave1', 0, '奴隶1', { master: 'seller' })
+    await give('slave2', 0, '奴隶2', { master: 'seller' })
+    await give('buyer', 1000, '买家')
+    await give('buyer2', 1000, '买家2')
+    await cmd('请求购买', '60', { id: 'buyer', name: '买家', at: [{ id: 'slave1', name: '奴隶1' }] })
+    await cmd('请求购买', '70', { id: 'buyer2', name: '买家2', at: [{ id: 'slave2', name: '奴隶2' }] })
+    const card = keyboardReply(await cmd('购买请求', '', { id: 'seller', name: '卖家' }))
+    expect(card.content).toContain('奴隶1')
+    expect(card.content).toContain('奴隶2')
+    const acceptSecond = card.buttons[1]![0]!.action.data!
+    expect(text((await press(acceptSecond, { id: 'seller', buttonId: 'slave_trade_3' })).session)).toContain('已接受买家2的求购')
+    expect((await player('slave2')).master).toBe('buyer2')
+    expect((await player('slave1')).master).toBe('seller')
+    expect((await player('seller')).currency).toBe(1070)
+    expect((await player('buyer2')).data.escrow).toBeUndefined()
+    expect((await player('buyer')).data.escrow).toBeDefined()
   })
 
   it('求购拒绝和主动取消都会退回冻结', async () => {

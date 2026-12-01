@@ -38,12 +38,12 @@ function rules(cfg: Config): HelpGroup {
     {
       emoji: '🏷️',
       command: '拍卖',
-      desc: `主人给自己的奴隶挂价，价格在实时身价的 ${pct(cfg.auction_min_ratio)}~${pct(cfg.auction_max_ratio)} 之间；全群可以点按钮按挂价买下，${everyText(cfg.auction_ttl)}内没人点就作废。成交另付 ${pct(cfg.purchase_tax_rate)} 手续费，被买的人基础身价${cfg.purchase_value_change < 0 ? '下降' : '上涨'} ${pct(Math.abs(cfg.purchase_value_change))}`,
+      desc: `主人给自己的奴隶挂价，价格在实时身价的 ${pct(cfg.auction_min_ratio)}~${pct(cfg.auction_max_ratio)} 之间；全群可以点按钮按挂价买下，${everyText(cfg.auction_ttl)}内没人点就作废。成交另付 ${pct(cfg.purchase_tax_rate)} 手续费，被买的人基础身价${cfg.purchase_value_change < 0 ? '下降' : '上涨'} ${pct(Math.abs(cfg.purchase_value_change))}。按键需要 Markdown 权限；发不出来就用 /拍卖列表 + /拍卖购买`,
     },
     {
       emoji: '📨',
       command: '请求购买',
-      desc: `向主人出价，不低于实时身价的 ${pct(cfg.request_min_ratio)}，不设上限；出价时先冻结价格 + 手续费，主人在 ${everyText(cfg.request_ttl)}内点接受才成交，拒绝或过期自动退回`,
+      desc: `向主人出价，不低于实时身价的 ${pct(cfg.request_min_ratio)}，不设上限；出价时先冻结价格 + 手续费，主人在 ${everyText(cfg.request_ttl)}内点接受才成交，拒绝或过期自动退回。主人没收到卡片时发 /购买请求`,
     },
     {
       emoji: '💪',

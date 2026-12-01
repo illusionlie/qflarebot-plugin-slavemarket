@@ -35,29 +35,32 @@ const pct = (rate: number) => `${round2(rate * 100)}%`
 /** 一个奴隶最多同时挂几条求购；卡片也最多展示这么多条 */
 const MAX_OFFERS = 5
 
-/** 按钮数据 `req:<a|r>:<奴隶 openid>:<买家 openid>:<过期时刻>:<主人 openid>:<群 openid>` */
-function requestData(action: 'a' | 'r', targetId: string, buyerId: string, endsAt: number, ownerId: string, groupId: string): string {
-  return `req:${action}:${targetId}:${buyerId}:${endsAt}:${ownerId}:${groupId}`
+/**
+ * 按钮数据 `req:<a|r>:<奴隶 openid>:<求购序号>:<过期时刻>:<群 openid 后 6 位>`。
+ * QQ 的按钮 data 长度有限，买家/主人/价格都从奴隶行上的求购状态读，别塞进载荷
+ */
+function requestData(action: 'a' | 'r', targetId: string, index: number, endsAt: number, groupSuffix: string): string {
+  return `req:${action}:${targetId}:${index}:${endsAt}:${groupSuffix}`
 }
 
 interface RequestButtonData {
   action: 'a' | 'r'
   target: string
-  buyer: string
+  index: number
   endsAt: number
-  owner: string
-  groupId: string
+  groupSuffix: string
 }
 
 function parseRequestData(data: string): RequestButtonData | undefined {
   if (typeof data !== 'string') return undefined
-  const [kind, action, target, buyer, endsText, owner, groupId, extra] = data.split(':')
-  if (kind !== 'req' || extra !== undefined || (action !== 'a' && action !== 'r') || !target || !buyer || !owner || !groupId) {
+  const [kind, action, target, indexText, endsText, groupSuffix, extra] = data.split(':')
+  if (kind !== 'req' || extra !== undefined || (action !== 'a' && action !== 'r') || !target || !groupSuffix) {
     return undefined
   }
+  const index = Number(indexText)
   const endsAt = Number(endsText)
-  if (!Number.isSafeInteger(endsAt) || endsAt <= 0) return undefined
-  return { action, target, buyer, endsAt, owner, groupId }
+  if (!Number.isSafeInteger(index) || index < 0 || !Number.isSafeInteger(endsAt) || endsAt <= 0) return undefined
+  return { action, target, index, endsAt, groupSuffix }
 }
 
 function removeOffer(slave: Player, buyerId: string): void {
@@ -86,6 +89,8 @@ type RequestOutcome =
       fee: number
       amount: number
       endsAt: number
+      /** 新报价在有效求购列表里的位置，按钮数据只带这个序号 */
+      index: number
     }
 
 /**
@@ -182,6 +187,7 @@ export async function requestPurchase(game: Game, tokens: TargetToken[]): Promis
           fee,
           amount,
           endsAt,
+          index: offers.length,
         },
       }
     },
@@ -193,20 +199,20 @@ export async function requestPurchase(game: Game, tokens: TargetToken[]): Promis
   const ownerName = nameOf(owner)
   const ttl = hms(outcome.endsAt - game.now)
   const ownerOnly = { type: 0 as const, specify_user_ids: [outcome.owner] }
-  const pairKey = `${target}:${game.userId}`
-  const accept = button.callback('接受', requestData('a', target, game.userId, outcome.endsAt, outcome.owner, game.groupId), {
+  const groupSuffix = game.groupId.slice(-6)
+  const accept = button.callback('接受', requestData('a', target, outcome.index, outcome.endsAt, groupSuffix), {
     id: TRADE_BUTTON_IDS[0],
     style: 1,
     permission: ownerOnly,
     visitedLabel: '已接受',
-    groupId: pairKey,
+    groupId: '1',
   })
-  const reject = button.callback('拒绝', requestData('r', target, game.userId, outcome.endsAt, outcome.owner, game.groupId), {
+  const reject = button.callback('拒绝', requestData('r', target, outcome.index, outcome.endsAt, groupSuffix), {
     id: TRADE_BUTTON_IDS[1],
     style: 0,
     permission: ownerOnly,
     visitedLabel: '已拒绝',
-    groupId: pairKey,
+    groupId: '1',
   })
   const notice = [
     `${qqAt(outcome.owner)} 有人想买你的奴隶 ${outcome.slaveName}`,
@@ -216,21 +222,30 @@ export async function requestPurchase(game: Game, tokens: TargetToken[]): Promis
   ].join('\n')
 
   let notified = false
+  let failure = ''
   try {
     const sent = await game.ctx.api.sendMessage(
       { scene: 'group', id: game.groupId },
       { markdown: { content: notice }, keyboard: keyboard([[accept, reject]]) },
     )
     notified = sent.ok
-    if (!sent.ok) game.ctx.logger.info('奴隶市场求购主动消息发送失败，回退到 /购买请求', { error: sent.error })
+    if (!sent.ok) {
+      failure = sent.error ?? '未知错误'
+      game.ctx.logger.info('奴隶市场求购主动消息发送失败，回退到 /购买请求', {
+        error: sent.error,
+        code: sent.code,
+        traceId: sent.traceId,
+      })
+    }
   } catch (err) {
-    game.ctx.logger.info('奴隶市场求购主动消息发送失败，回退到 /购买请求', { error: err instanceof Error ? err.message : String(err) })
+    failure = err instanceof Error ? err.message : String(err)
+    game.ctx.logger.info('奴隶市场求购主动消息发送失败，回退到 /购买请求', { error: failure })
   }
 
   return [
     `已向${ownerName}发出求购：以 ${money(outcome.price)} 金币买 ${outcome.slaveName}`,
     `已冻结 ${money(outcome.amount)} 金币（含手续费 ${money(outcome.fee)}），${ttl}内没成交会自动退回`,
-    notified ? '已经给主人发了带 @ 的处理卡片。' : '没能主动通知主人，让 TA 发 /购买请求 查看。',
+    notified ? '已经给主人发了带 @ 的处理卡片。' : `没能主动通知主人（${failure}）。让 TA 发 /购买请求 查看。`,
     '反悔可以发 /取消请求。',
   ].join('\n')
 }
@@ -335,7 +350,7 @@ async function settleRequest(
 export async function pendingRequests(game: Game): Promise<GameReply> {
   const slaves = await loadSlaves(game.db, game.groupId, game.userId, game.group.season, game.cfg)
   const rows = slaves
-    .flatMap((slave) => activeOffers(slave, game.now).map((offer) => ({ slave, offer })))
+    .flatMap((slave) => activeOffers(slave, game.now).map((offer, index) => ({ slave, offer, index })))
     .sort((a, b) => a.offer.endsAt - b.offer.endsAt || a.slave.id.localeCompare(b.slave.id))
   if (!rows.length) return '现在没有待处理的购买请求'
 
@@ -354,24 +369,31 @@ export async function pendingRequests(game: Game): Promise<GameReply> {
   ].join('\n')
 
   const ownerOnly = { type: 0 as const, specify_user_ids: [game.userId] }
+  const groupSuffix = game.groupId.slice(-6)
   const keyboardRows = shown.map((r, i) => [
-    button.callback('接受', requestData('a', r.slave.id, r.offer.buyer, r.offer.endsAt, game.userId, game.groupId), {
+    button.callback('接受', requestData('a', r.slave.id, r.index, r.offer.endsAt, groupSuffix), {
       id: TRADE_BUTTON_IDS[i * 2],
       style: 1,
       permission: ownerOnly,
       visitedLabel: '已接受',
-      groupId: `${r.slave.id}:${r.offer.buyer}`,
+      groupId: String(i + 1),
     }),
-    button.callback('拒绝', requestData('r', r.slave.id, r.offer.buyer, r.offer.endsAt, game.userId, game.groupId), {
+    button.callback('拒绝', requestData('r', r.slave.id, r.index, r.offer.endsAt, groupSuffix), {
       id: TRADE_BUTTON_IDS[i * 2 + 1],
       style: 0,
       permission: ownerOnly,
       visitedLabel: '已拒绝',
-      groupId: `${r.slave.id}:${r.offer.buyer}`,
+      groupId: String(i + 1),
     }),
   ])
   const sent = await game.session.reply({ markdown: { content }, keyboard: keyboard(keyboardRows) })
-  return sent.ok ? undefined : content
+  if (sent.ok) return undefined
+  game.ctx.logger.warn('奴隶市场求购列表卡片发送失败，退回文字', {
+    error: sent.error,
+    code: sent.code,
+    traceId: sent.traceId,
+  })
+  return `${content}\n⚠️ 按键没发出去（机器人可能没有原生 Markdown 权限）：${sent.error ?? '未知错误'}`
 }
 
 /** 打字处理：/处理请求 接受|拒绝 @买家；只有一个待处理时可以不 @ */
@@ -422,11 +444,7 @@ export async function requestButton(input: ButtonInput<Config>): Promise<Outgoin
   const { session, ctx, interaction, buttonData } = input
   const parsed = parseRequestData(buttonData)
   if (!parsed) return 1
-  if (session.scene !== 'group' || session.targetId !== parsed.groupId) return 4
-  if (session.userId !== parsed.owner) {
-    await interaction.ack(1)
-    return '这条求购只能由主人处理'
-  }
+  if (session.scene !== 'group' || !session.targetId.endsWith(parsed.groupSuffix)) return 4
   const now = Date.now()
   if (now > parsed.endsAt) {
     await interaction.ack(1)
@@ -438,7 +456,11 @@ export async function requestButton(input: ButtonInput<Config>): Promise<Outgoin
   }
   let code: 0 | 1 = 1
   const out = await runGame(session, ctx, async (game) => {
-    const result = await settleRequest(game, parsed.action, parsed.target, parsed.buyer, parsed.endsAt)
+    const slave = (await game.load([parsed.target])).get(parsed.target)!
+    if (slave.master !== game.userId) return '这条求购只能由主人处理'
+    const offer = activeOffers(slave, game.now)[parsed.index]
+    if (!offer || offer.endsAt !== parsed.endsAt) return '这个请求已经过期或被处理了，发 /购买请求 重新查看'
+    const result = await settleRequest(game, parsed.action, parsed.target, offer.buyer, parsed.endsAt)
     code = result.code
     return result.text
   })

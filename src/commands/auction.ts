@@ -44,27 +44,27 @@ export function auctionRange(live: number, cfg: Config): { low: number; high: nu
   }
 }
 
-/** 按钮数据 `auc:<奴隶 openid>:<价格>:<过期时刻>:<卖家 openid>:<群 openid>` */
-function auctionData(targetId: string, price: number, endsAt: number, sellerId: string, groupId: string): string {
-  return `auc:${targetId}:${price}:${endsAt}:${sellerId}:${groupId}`
+/**
+ * 按钮数据 `auc:<奴隶 openid>:<过期时刻>:<群 openid 后 6 位>`。
+ * QQ 的按钮 data 长度有限，价格、卖家都从奴隶行上的拍卖状态读，别塞进载荷
+ */
+function auctionData(targetId: string, endsAt: number, groupSuffix: string): string {
+  return `auc:${targetId}:${endsAt}:${groupSuffix}`
 }
 
 interface AuctionButtonData {
   target: string
-  price: number
   endsAt: number
-  seller: string
-  groupId: string
+  groupSuffix: string
 }
 
 function parseAuctionData(data: string): AuctionButtonData | undefined {
   if (typeof data !== 'string') return undefined
-  const [kind, target, priceText, endsText, seller, groupId, extra] = data.split(':')
-  if (kind !== 'auc' || extra !== undefined || !target || !seller || !groupId) return undefined
-  const price = Number(priceText)
+  const [kind, target, endsText, groupSuffix, extra] = data.split(':')
+  if (kind !== 'auc' || extra !== undefined || !target || !groupSuffix) return undefined
   const endsAt = Number(endsText)
-  if (!Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(endsAt) || endsAt <= 0) return undefined
-  return { target, price, endsAt, seller, groupId }
+  if (!Number.isSafeInteger(endsAt) || endsAt <= 0) return undefined
+  return { target, endsAt, groupSuffix }
 }
 
 function worthText(before: number, after: number): string {
@@ -140,15 +140,21 @@ export async function listAuction(game: Game, tokens: TargetToken[]): Promise<Ga
     `${hms(ttlMs)}内点「购买」直接成交，过期没人点就作废。`,
     '发不出按键时：发 /拍卖列表 查看编号，再用 /拍卖购买 市场编号',
   ].join('\n')
-  const buy = button.callback('购买', auctionData(target, listed.price, listed.endsAt, game.userId, game.groupId), {
+  const buy = button.callback('购买', auctionData(target, listed.endsAt, game.groupId.slice(-6)), {
     id: TRADE_BUTTON_IDS[0],
     style: 4,
     permission: { type: 2 },
     visitedLabel: '已结束',
-    groupId: target,
+    groupId: '1',
   })
   const sent = await game.session.reply({ markdown: { content }, keyboard: keyboard([[buy]]) })
-  return sent.ok ? undefined : content
+  if (sent.ok) return undefined
+  game.ctx.logger.warn('奴隶市场拍卖卡片发送失败，退回文字', {
+    error: sent.error,
+    code: sent.code,
+    traceId: sent.traceId,
+  })
+  return `${content}\n⚠️ 按键没发出去（机器人可能没有原生 Markdown 权限）：${sent.error ?? '未知错误'}`
 }
 
 /** 在售拍卖：按市场编号展示，最多 5 条带「买」按钮；打字路径用 /拍卖购买 市场编号 */
@@ -176,16 +182,22 @@ export async function auctionList(game: Game): Promise<GameReply> {
   const content = ['🔨 在售拍卖', ...lines, '点「买」直接成交；没按钮的发 /拍卖购买 编号'].join('\n')
 
   const rows = shown.map((x, i) => [
-    button.callback(`买${x.marketNo}`, auctionData(x.player.id, x.auction.price, x.auction.endsAt, x.auction.seller, game.groupId), {
+    button.callback(`买${x.marketNo}`, auctionData(x.player.id, x.auction.endsAt, game.groupId.slice(-6)), {
       id: TRADE_BUTTON_IDS[i],
       style: 4,
       permission: { type: 2 },
       visitedLabel: '已结束',
-      groupId: x.player.id,
+      groupId: String(i + 1),
     }),
   ])
   const sent = await game.session.reply({ markdown: { content }, keyboard: keyboard(rows) })
-  return sent.ok ? undefined : content
+  if (sent.ok) return undefined
+  game.ctx.logger.warn('奴隶市场拍卖列表卡片发送失败，退回文字', {
+    error: sent.error,
+    code: sent.code,
+    traceId: sent.traceId,
+  })
+  return `${content}\n⚠️ 按键没发出去（机器人可能没有原生 Markdown 权限）：${sent.error ?? '未知错误'}`
 }
 
 /** 卖家撤拍：清掉拍卖字段，写奴隶那一行 */
@@ -209,7 +221,8 @@ interface TradeResult {
 
 /**
  * 拍卖成交：价格按挂出时定的，买家另付手续费；原主人拿全价，被买的人额外得十分之一。
- * 按钮和打字路径共用。`expected` 来自按钮数据，防止点击的是已经变过的旧卡片
+ * 按钮和打字路径共用。`expected` 只带过期时刻，价格和卖家从奴隶行上的拍卖状态读，
+ * 防止点的是已经换过价的旧卡片
  */
 async function settleAuction(game: Game, targetId: string, expected?: AuctionButtonData): Promise<TradeResult> {
   if (targetId === game.session.botId) return { text: '不可以购买我捏~', code: 1 }
@@ -223,7 +236,7 @@ async function settleAuction(game: Game, targetId: string, expected?: AuctionBut
       if (slave.id === buyer.id) return { save: [], result: { text: '不可以购买自己捏~', code: 1 } }
       const auction = activeAuction(slave, game.now)
       if (!auction) return { save: [], result: { text: '这个拍卖已经结束或不存在了，发 /拍卖列表 看看别的', code: 1 } }
-      if (expected && (auction.price !== expected.price || auction.endsAt !== expected.endsAt || auction.seller !== expected.seller)) {
+      if (expected && auction.endsAt !== expected.endsAt) {
         return { save: [], result: { text: '这个拍卖已经变了，发 /拍卖列表 重新看看', code: 1 } }
       }
       if (slave.master !== auction.seller) return { save: [], result: { text: '这个拍卖已经失效了（卖家已经换人）', code: 1 } }
@@ -290,16 +303,12 @@ export async function auctionBuy(game: Game, tokens: TargetToken[]): Promise<Gam
   return (await settleAuction(game, target)).text
 }
 
-/** 拍卖卡片的回调：只许群里、非卖家点；过期和重复点击都拦在这里 */
+/** 拍卖卡片的回调：只许群里点；卖家自己点会被成交时的 master 检查拦住；过期和重复点击也拦在这里 */
 export async function auctionButton(input: ButtonInput<Config>): Promise<OutgoingMessage[] | number | string> {
   const { session, ctx, interaction, buttonData } = input
   const parsed = parseAuctionData(buttonData)
   if (!parsed) return 1
-  if (session.scene !== 'group' || session.targetId !== parsed.groupId) return 4
-  if (session.userId === parsed.seller) {
-    await interaction.ack(1)
-    return '不能买自己挂的拍卖'
-  }
+  if (session.scene !== 'group' || !session.targetId.endsWith(parsed.groupSuffix)) return 4
   const now = Date.now()
   if (now > parsed.endsAt) {
     await interaction.ack(1)
