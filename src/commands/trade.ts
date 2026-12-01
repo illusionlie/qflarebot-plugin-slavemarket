@@ -1,7 +1,7 @@
 import copywriting from '../copywriting.json'
 import type { Config } from '../config.js'
 import { type Game, type GameReply, noTarget } from '../game.js'
-import { type Player, bankOf, clampValue, liveValue, nameOf, pendingInterest, protectOf, round2, sample } from '../model.js'
+import { type Player, bankOf, clampValue, directValueEnabled, liveValue, nameOf, pendingInterest, protectOf, round2, sample } from '../model.js'
 import { marketHtml, renderImage } from '../render.js'
 import { loadGroupPlayers, loadSlaves, poorOf } from '../store.js'
 import { CALENDAR_WEEK, hoursMinutes, weekIndex } from '../time.js'
@@ -85,7 +85,7 @@ export async function purchase(game: Game, tokens: TargetToken[]): Promise<GameR
 
     if (slave.master === buyer.id) return { save: [], result: '你已经是他的主人了' }
     // 贫困线放在「买不起」「冷却中」前面：又贫困又钱不够的人，先让他知道真正卡住自己的是身价
-    if ((await game.poorSetFor(buyer)).has(buyer.id)) {
+    if (await game.isPoorForTrade(buyer)) {
       return { save: [], result: '你的身价在本群垫底（贫困线），不能购买奴隶，先 /打工 把身价提上去' }
     }
     if (buyer.currency < total) return { save: [], result: `你买不起！需要${money(total)}金币（含手续费${money(fee)}）` }
@@ -94,6 +94,13 @@ export async function purchase(game: Game, tokens: TargetToken[]): Promise<GameR
     if (!game.ignoreCd && since < cd) return { save: [], result: `购买冷却中，剩余时间：${hoursMinutes(cd - since)}` }
     if (slave.id === buyer.master) return { save: [], result: sample(copywriting.buyMaster) }
 
+    // 只校验用到的当期直系人数；非当期玩家按新人价计，已有的行版本校验会捕捉建档。
+    const directCounts: { id: string; count: number }[] = []
+    if (directValueEnabled(cfg)) {
+      if (slave.isCurrent) directCounts.push({ id: slave.id, count: slave.directCount })
+      if (buyer.isCurrent && cfg.poverty_count > 0) directCounts.push({ id: buyer.id, count: buyer.directCount })
+    }
+    const checks = directCounts.length ? { directCounts } : undefined
     const buyerLeft = round2(buyer.currency - total)
     buyer.currency = buyerLeft
     buyer.data.purchaseAt = game.now
@@ -115,6 +122,7 @@ export async function purchase(game: Game, tokens: TargetToken[]): Promise<GameR
       slave.master = buyer.id
       return {
         save: [buyer, slave],
+        checks,
         tax: fee,
         result: `成功购买了${slaveName}！${spent}\n${slaveName}获得了${money(price)}金币，现在拥有${money(slave.currency)}金币，${worth}`,
       }
@@ -129,10 +137,11 @@ export async function purchase(game: Game, tokens: TargetToken[]): Promise<GameR
     const ownerName = nameOf(owner)
     return {
       save: [buyer, slave, owner],
+      checks,
       tax: fee,
       result: `成功从${ownerName}那里购买了${slaveName}！${spent}\n${ownerName}获得了${money(price)}金币，现在拥有${money(owner.currency)}金币\n${slaveName}额外获得了${money(bonus)}金币，现在拥有${money(slave.currency)}金币，${worth}`,
     }
-  })
+  }, true)
 }
 
 /** 放生奴隶（上游 releaseSlave.js）：只改奴隶那一行 */
@@ -153,10 +162,19 @@ export async function release(game: Game, tokens: TargetToken[]): Promise<GameRe
  * 赎身后基础身价上涨。冷却、每周次数、按自然周清零的规则不变
  */
 export async function buyBack(game: Game): Promise<GameReply> {
-  return game.mutate<string>([game.userId], async (ps) => {
+  return game.mutate<string | string[]>([game.userId], async (ps) => {
     const me = ps.get(game.userId)!
     const cfg = game.cfg
-    if (!me.master) return { save: [], result: '你还没有主人，不需要赎身' }
+    const free = '你还没有主人，不需要赎身'
+    if (!me.master) return { save: [], result: free }
+    const owner = (await (cfg.poverty_count > 0 ? game.loadValued([me.master]) : game.load([me.master]))).get(me.master)!
+    if (await game.isPoorForTrade(owner)) {
+      // 主人可能刚跌入贫困线：沿用免费跑路，不扣款、不消耗赎身次数。
+      me.master = ''
+      delete me.data.boughtAt
+      const checks = directValueEnabled(cfg) ? { version: owner, directCounts: [{ id: owner.id, count: owner.directCount }] } : { version: owner }
+      return { save: [me], checks, result: [`你的主人${nameOf(owner)}身价在本群垫底，你趁机跑路了，现在是自由身`, free] }
+    }
     const quote = liveValue(me, cfg)
     const price = round2(quote * (1 + cfg.buyback_premium_rate))
     if (me.currency < price) return { save: [], result: `你买不起自己！需要${price}金币` }
@@ -168,10 +186,12 @@ export async function buyBack(game: Game): Promise<GameReply> {
     const remaining = cfg.buyback_cooldown * 1000 - (game.now - (me.data.buyBackAt ?? 0))
     if (!game.ignoreCd && remaining > 0) return { save: [], result: `赎身冷却中，剩余时间：${hoursMinutes(remaining)}` }
 
-    const owner = (await game.load([me.master])).get(me.master)!
     // 主人的份封顶在赎身价：倍数被配得比溢价还高时，不能凭空多出钱来
     const masterGets = Math.min(price, round2(quote * cfg.buyback_master_rate))
     const toPool = round2(price - masterGets)
+    const directCounts = [{ id: me.id, count: me.directCount }]
+    if (cfg.poverty_count > 0 && owner.isCurrent) directCounts.push({ id: owner.id, count: owner.directCount })
+    const checks = directValueEnabled(cfg) ? { directCounts } : undefined
     me.currency = round2(me.currency - price)
     me.value = round2(me.value * (1 + cfg.buyback_value_bonus))
     me.master = ''
@@ -183,10 +203,11 @@ export async function buyBack(game: Game): Promise<GameReply> {
 
     return {
       save: [me, owner],
+      checks,
       tax: toPool,
       result: `成功以${price}金币买回了自己！\n现在你的身价是${me.value}金币（基础身价）\n你支付的${price}金币中，${masterGets}金币归${nameOf(owner)}（现在拥有${owner.currency}金币），${toPool}金币进了群奖池\n你现在拥有${me.currency}金币`,
     }
-  })
+  }, true)
 }
 
 const MY_SLAVES_SHOWN = 50
@@ -195,7 +216,9 @@ const MY_SLAVES_SHOWN = 50
 export async function mySlaveList(game: Game): Promise<GameReply> {
   const { cfg, now } = game
   const me = (await game.load([game.userId])).get(game.userId)!
-  const slaves = await mySlaves(game)()
+  const slaves = await loadSlaves(game.db, game.groupId, game.userId, game.group.season, cfg, directValueEnabled(cfg))
+  // 身价里的直属人数与回复里的名单来自同一次读取。
+  if (me.isCurrent) me.directCount = slaves.length
   const master = me.master ? nameOf((await game.load([me.master])).get(me.master)!) : '无'
   const bank = bankOf(me, cfg, now)
   const lines = [

@@ -59,7 +59,7 @@ function claimableBonus(me: Player, prize: FundPrize | null): number {
 }
 
 export async function bankInfo(game: Game): Promise<GameReply> {
-  const me = (await game.load([game.userId])).get(game.userId)!
+  const me = (await game.loadValued([game.userId])).get(game.userId)!
   const cfg = game.cfg
   const bank = bankOf(me, cfg, game.now)
   const bonus = claimableBonus(me, game.group.board?.prize ?? null)

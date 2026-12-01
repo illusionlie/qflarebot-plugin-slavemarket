@@ -688,6 +688,27 @@
         "minimum": 0,
         "description": "加减绝对值均不超过此数；设为 0 关闭余额浮动"
       },
+      "master_value_penalty": {
+        "type": "number",
+        "title": "自己有主人时扣减的实时身价",
+        "default": 8,
+        "minimum": 0,
+        "description": "与直属人数和余额浮动叠加；设为 0 关闭此扣减"
+      },
+      "direct_slave_value_bonus": {
+        "type": "number",
+        "title": "每名直属奴隶增加的实时身价",
+        "default": 3,
+        "minimum": 0,
+        "description": "只计本群本期直属；设为 0 关闭加成"
+      },
+      "direct_slave_value_cap": {
+        "type": "number",
+        "title": "直属奴隶增加实时身价的上限",
+        "default": 12,
+        "minimum": 0,
+        "description": "与余额浮动上限分开；设为 0 关闭加成"
+      },
       "poverty_count": {
         "type": "integer",
         "title": "贫困线人数",
@@ -828,6 +849,9 @@
     "balance_value_threshold": 500,
     "balance_value_slope": 0.02,
     "balance_value_cap": 20,
+    "master_value_penalty": 8,
+    "direct_slave_value_bonus": 3,
+    "direct_slave_value_cap": 12,
     "poverty_count": 3,
     "fund_payout_top1": 0.5,
     "fund_payout_top2": 0.3,

@@ -111,6 +111,9 @@ export interface Config {
   balance_value_threshold: number
   balance_value_slope: number
   balance_value_cap: number
+  master_value_penalty: number
+  direct_slave_value_bonus: number
+  direct_slave_value_cap: number
   /** 贫困线：排除默认实时身价后，本期身价排最后这么多位；0 = 关闭 */
   poverty_count: number
 
@@ -246,6 +249,9 @@ export const configSchema = {
     balance_value_threshold: num('实时身价的金币余额基准', 500, { minimum: 0 }),
     balance_value_slope: num('与基准每差 1 金币，实时身价变动多少', 0.02, { minimum: 0, description: '设为 0 关闭余额浮动' }),
     balance_value_cap: num('余额浮动的加减上限', 20, { minimum: 0, description: '加减绝对值均不超过此数；设为 0 关闭余额浮动' }),
+    master_value_penalty: num('自己有主人时扣减的实时身价', 8, { minimum: 0, description: '与直属人数和余额浮动叠加；设为 0 关闭此扣减' }),
+    direct_slave_value_bonus: num('每名直属奴隶增加的实时身价', 3, { minimum: 0, description: '只计本群本期直属；设为 0 关闭加成' }),
+    direct_slave_value_cap: num('直属奴隶增加实时身价的上限', 12, { minimum: 0, description: '与余额浮动上限分开；设为 0 关闭加成' }),
     poverty_count: int('贫困线人数', 3, {
       minimum: 0,
       description: '排除等于新人默认实时身价的人，再取本期倒数 N 位（并列都算）：不能购买奴隶，名下的奴隶会跑路。0 = 关闭',

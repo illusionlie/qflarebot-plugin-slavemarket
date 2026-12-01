@@ -64,13 +64,28 @@ describe('周序号', () => {
 describe('model 的纯函数', () => {
   it('实时身价按到账余额双向浮动，封顶、保留两位小数并守住身价下限', () => {
     expect(defaultLiveValue(cfg)).toBe(90)
-    const quote = (currency: number, value = 100) => liveValue({ value, currency }, cfg)
+    const quote = (currency: number, value = 100) => liveValue({ value, currency, master: '', directCount: 0 }, cfg)
     expect([quote(0), quote(499), quote(500), quote(501), quote(1500), quote(3000)]).toEqual([90, 99.98, 100, 100.02, 120, 120])
     expect(quote(500.76)).toBe(100.02)
     expect(quote(0, 13)).toBe(10)
-    expect(liveValue({ value: 100, currency: 0 }, { ...cfg, balance_value_threshold: 3000 })).toBe(80)
-    expect(liveValue({ value: 100, currency: 0 }, { ...cfg, balance_value_slope: 0 })).toBe(100)
-    expect(liveValue({ value: 100, currency: 0 }, { ...cfg, balance_value_cap: 0 })).toBe(100)
+    const fresh = { value: 100, currency: 0, master: '', directCount: 0 }
+    expect(liveValue(fresh, { ...cfg, balance_value_threshold: 3000 })).toBe(80)
+    expect(liveValue(fresh, { ...cfg, balance_value_slope: 0 })).toBe(100)
+    expect(liveValue(fresh, { ...cfg, balance_value_cap: 0 })).toBe(100)
+  })
+  it('有主扣减、直属加成和余额浮动叠加，各自可以关闭', () => {
+    const player = { value: 100, currency: 500, master: 'owner', directCount: 3 }
+    expect(liveValue(player, cfg)).toBe(101)
+    expect(liveValue({ ...player, directCount: 0 }, cfg)).toBe(92)
+    expect(liveValue({ ...player, directCount: 4 }, cfg)).toBe(104)
+    expect(liveValue({ ...player, directCount: 5, currency: 1500 }, cfg)).toBe(124)
+    expect(liveValue({ ...player, master: '' }, cfg)).toBe(109)
+    expect(liveValue(player, { ...cfg, master_value_penalty: 0 })).toBe(109)
+    expect(liveValue(player, { ...cfg, direct_slave_value_bonus: 0 })).toBe(92)
+    expect(liveValue(player, { ...cfg, direct_slave_value_cap: 0 })).toBe(92)
+    expect(liveValue({ ...player, currency: 1500 }, { ...cfg, balance_value_slope: 0 })).toBe(101)
+    expect(liveValue({ ...player, value: 10, currency: 0 }, cfg)).toBe(10)
+    expect(liveValue(player, { ...cfg, master_value_penalty: 2.25, direct_slave_value_bonus: 1.32, direct_slave_value_cap: 3.5 })).toBe(101.25)
   })
   it('settleInterest：interestAt 坏掉时不动 bank，不会把 accrued 带成 NaN', () => {
     for (const interestAt of [Number.NaN, undefined, 'yesterday', Number.POSITIVE_INFINITY]) {
@@ -223,7 +238,7 @@ describe('savePlayers', () => {
 })
 
 describe('贫困线', () => {
-  const p = (id: string, value: number, currency = 0) => ({ id, value, currency })
+  const p = (id: string, value: number, currency = 0) => ({ id, value, currency, master: '', directCount: 0 })
   const names = (s: Set<string>) => [...s].sort()
 
   it('排除恰好等于新人实时身价的人，高于该值的人也可能垫底', () => {
@@ -252,9 +267,12 @@ describe('贫困线', () => {
     ps.get('b')!.value = 110
     ps.get('c')!.value = 95
     await savePlayers(db, G, g, [...ps.values()], WED)
-    expect([...(await loadPoor(db, G, g.season, active)).keys()]).toEqual(['c'])
+    const before = await loadPoor(db, G, g.season, active)
+    expect([...before.values()].filter((w) => w.isPoor).map((w) => w.id)).toEqual(['c'])
+    expect(before.get('b')).toEqual({ id: 'b', ver: 1, directCount: 0, isPoor: false })
     db.sqlite.prepare('UPDATE p_slavemarket_players SET data = ? WHERE group_id = ? AND user_id = ?').run(JSON.stringify({ bank: { balance: 1500 } }), G, 'c')
-    expect([...(await loadPoor(db, G, g.season, active)).keys()]).toEqual(['b'])
+    const after = await loadPoor(db, G, g.season, active)
+    expect([...after.values()].filter((w) => w.isPoor).map((w) => w.id)).toEqual(['b'])
     expect((await loadPoor(db, G, g.season + 1, active)).size).toBe(0)
     expect((await loadPoor(db, G, g.season, { ...active, poverty_count: 0 })).size).toBe(0)
   })

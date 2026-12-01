@@ -12,6 +12,7 @@ const pct = (rate: number) => `${round2(rate * 100)}%`
 function rules(cfg: Config): HelpGroup {
   const freshValue = defaultLiveValue(cfg)
   const valueAdjustment = `浮动额 =（金币余额 − ${cfg.balance_value_threshold}）× ${cfg.balance_value_slope}，最多上浮或下浮 ${cfg.balance_value_cap}；系数或上限为 0 时不浮动`
+  const relationshipAdjustment = `有主人时扣 ${cfg.master_value_penalty}（设为 0 不扣）；自己在本群本期每有 1 名直属奴隶加 ${cfg.direct_slave_value_bonus}，合计最多加 ${cfg.direct_slave_value_cap}，不计直属奴隶名下的奴隶。每名加成或总上限为 0 时不加。两项可同时生效，都不受余额变化影响`
   const items: HelpGroup['items'] = [
     { emoji: '💰', command: '金币就是银行余额', desc: '不用存取款，身上的金币直接按下面的银行规则计息' },
     {
@@ -27,7 +28,7 @@ function rules(cfg: Config): HelpGroup {
     {
       emoji: '📈',
       command: '实时身价',
-      desc: `实时身价 = 基础身价 + 余额浮动额，最低 ${cfg.min_value}。${valueAdjustment}。初始基础身价 ${cfg.reset_base_value}，余额为 0 时的初始实时身价是 ${freshValue}。市场和银行信息显示实时身价，市场仍按基础身价编号。余额浮动不改基础身价，打工收入仍按基础身价算`,
+      desc: `实时身价 = 基础身价 + 余额浮动额 − 有主扣减 + 直属奴隶加成，保留两位小数，最低 ${cfg.min_value}。${valueAdjustment}。${relationshipAdjustment}。初始基础身价 ${cfg.reset_base_value}，余额为 0 且没有主仆关系时的初始实时身价是 ${freshValue}。市场和银行信息显示实时身价，市场仍按基础身价编号。${cfg.poverty_count > 0 ? '贫困线、' : ''}本期身价榜和换期时的群奖池排名都按实时身价算。这些调整不改基础身价，打工收入仍按基础身价算`,
     },
     {
       emoji: '🛒',
@@ -49,7 +50,7 @@ function rules(cfg: Config): HelpGroup {
     items.push({
       emoji: '⚠️',
       command: '贫困线',
-      desc: `在本期玩家中，先排除实时身价恰好等于初始值（${freshValue}）的人，再取实时身价最低的 ${cfg.poverty_count} 位（末位并列都算）。高于初始值也可能入线。每条命令开头按当时名单处理：入线的人不能购买奴隶，名下的奴隶会跑路；自己的主人入线时，自己也会自动跑路`,
+      desc: `在本期玩家中，先排除实时身价恰好等于初始值（${freshValue}）的人，再取实时身价最低的 ${cfg.poverty_count} 位（末位并列都算）。高于初始值也可能入线。命令执行前先处理跑路：主人入线时自己恢复自由，再按更新后的关系判定自己；入线的人不能购买奴隶，名下的奴隶会跑路`,
     })
   }
   items.push(

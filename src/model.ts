@@ -64,6 +64,8 @@ export interface Player {
   ver: number
   /** 是否在本期有存档；旧期或未写入的玩家不参与本期身价排名 */
   isCurrent: boolean
+  /** 估值读取时统计的本期直属人数，不写入数据库。 */
+  directCount: number
 }
 
 /** 数据库里的一行 */
@@ -79,7 +81,7 @@ export interface PlayerRow {
 }
 
 export function freshPlayer(id: string, cfg: Config, nickname = '', ver = 0): Player {
-  return { id, nickname, currency: 0, value: cfg.reset_base_value, master: '', data: {}, ver, isCurrent: false }
+  return { id, nickname, currency: 0, value: cfg.reset_base_value, master: '', data: {}, ver, isCurrent: false, directCount: 0 }
 }
 
 /**
@@ -114,7 +116,7 @@ export function toPlayer(row: PlayerRow | null | undefined, id: string, season: 
     }
     if (typeof bank.interestBase !== 'number') bank.interestBase = 0
   }
-  return { id, nickname: row.nickname, currency, value: row.value, master: row.master, data, ver: row.ver, isCurrent: true }
+  return { id, nickname: row.nickname, currency, value: row.value, master: row.master, data, ver: row.ver, isCurrent: true, directCount: 0 }
 }
 
 /** 上游的 formatCurrency：保留两位小数 */
@@ -127,16 +129,22 @@ export function clampValue(v: number, cfg: Config): number {
   return Math.max(cfg.min_value, round2(v))
 }
 
-/** 实时身价只用到账余额计算，不改变存档里的基础身价。 */
-export function liveValue(p: Pick<Player, 'value' | 'currency'>, cfg: Config): number {
+export function directValueEnabled(cfg: Config): boolean {
+  return cfg.direct_slave_value_bonus > 0 && cfg.direct_slave_value_cap > 0
+}
+
+/** 余额和当期主仆关系只影响实时身价，不写回基础身价。 */
+export function liveValue(p: Pick<Player, 'value' | 'currency' | 'master' | 'directCount'>, cfg: Config): number {
   const { balance_value_threshold: threshold, balance_value_slope: slope, balance_value_cap: cap } = cfg
   const delta = (p.currency - threshold) * slope
   const adjustment = slope > 0 && cap > 0 && !Number.isNaN(delta) ? Math.max(-cap, Math.min(cap, delta)) : 0
-  return clampValue(p.value + adjustment, cfg)
+  const penalty = p.master && cfg.master_value_penalty > 0 ? cfg.master_value_penalty : 0
+  const bonus = directValueEnabled(cfg) ? Math.min(p.directCount * cfg.direct_slave_value_bonus, cfg.direct_slave_value_cap) : 0
+  return clampValue(p.value + adjustment - penalty + bonus, cfg)
 }
 
 export function defaultLiveValue(cfg: Config): number {
-  return liveValue({ value: cfg.reset_base_value, currency: 0 }, cfg)
+  return liveValue({ value: cfg.reset_base_value, currency: 0, master: '', directCount: 0 }, cfg)
 }
 
 export function nameOf(p: Pick<Player, 'id' | 'nickname'>): string {
