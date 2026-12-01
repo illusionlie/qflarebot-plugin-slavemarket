@@ -913,13 +913,17 @@ describe('拍卖与求购', () => {
   it('拍卖列表和打字购买；卖家可以撤拍', async () => {
     await setupTrade()
     await cmd('拍卖奴隶', '1 120', { id: 'seller', name: '卖家' })
-    const list = text(await cmd('拍卖列表', '', { id: 'buyer' }))
-    expect(list).toContain('🔨 在售拍卖')
-    expect(list).toContain('挂价 120.00 金币')
-
     const market = text(await cmd('奴隶市场'))
     const line = market.split('\n').find((l) => /^\d+\. 奴隶\s/.test(l))!
     const no = /^(\d+)\./.exec(line)![1]
+
+    // 行首用 [编号] 而不是 `编号.`：markdown 会把 `4.` 当成有序列表从 1 重新编号
+    const card = keyboardReply(await cmd('拍卖列表', '', { id: 'buyer' }))
+    expect(card.content).toContain('🔨 在售拍卖')
+    expect(card.content).toContain('挂价 120.00 金币')
+    expect(card.content).toContain(`[${no}] 奴隶`)
+    expect(card.buttons[0]![0]!.render_data.label).toBe(`买${no}`)
+
     expect(text(await cmd('拍卖购买', no, { id: 'buyer' }))).toContain('成功从卖家的拍卖买下了奴隶')
     expect((await player('slave1')).master).toBe('buyer')
 

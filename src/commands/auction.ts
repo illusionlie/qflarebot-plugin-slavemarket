@@ -173,7 +173,8 @@ export async function auctionList(game: Game): Promise<GameReply> {
   const texted = listings.slice(0, MAX_LISTINGS_TEXT)
   const lines = texted.map(
     (x) =>
-      `${x.marketNo}. ${nameOf(x.player)} 挂价 ${money(x.auction.price)} 金币（实时身价 ${money(liveValue(x.player, game.cfg))}） 卖家 ${nameOf(sellers.get(x.auction.seller) ?? { id: x.auction.seller, nickname: '' })}（剩 ${hms(x.auction.endsAt - game.now)}）`,
+      // 行首别用 `4.`：带键盘的消息走 markdown，会被当成有序列表从 1 重新编号
+      `[${x.marketNo}] ${nameOf(x.player)} 挂价 ${money(x.auction.price)} 金币（实时身价 ${money(liveValue(x.player, game.cfg))}） 卖家 ${nameOf(sellers.get(x.auction.seller) ?? { id: x.auction.seller, nickname: '' })}（剩 ${hms(x.auction.endsAt - game.now)}）`,
   )
   if (listings.length > texted.length) {
     const rest = listings.slice(texted.length).map((x) => x.marketNo).join('、')
