@@ -7,11 +7,11 @@ import { loadGroupPlayers, loadSlaves, poorOf } from '../store.js'
 import { CALENDAR_WEEK, hoursMinutes, weekIndex } from '../time.js'
 import type { TargetToken } from '../targets.js'
 
-/** 图文共用市场规则。手续费或贫困线关着，就不提示对应规则 */
+const marketPricing = '编号按基础身价从高到低排 · 显示当前身价，按购买时的当前身价结算'
+
+/** 图文共用市场提醒。手续费或贫困线关着，就不提示对应规则 */
 const marketTip = (cfg: Config) =>
   [
-    '编号按基础身价从高到低排',
-    '显示当前身价，按购买时的当前身价结算',
     cfg.purchase_tax_rate > 0 ? `另付 ${round2(cfg.purchase_tax_rate * 100)}% 手续费进群奖池` : '',
     cfg.poverty_count > 0 ? '⚠贫困线的人不能购买奴隶' : '',
   ]
@@ -51,13 +51,16 @@ export async function market(game: Game): Promise<GameReply> {
   }
   const shown = all.slice(0, game.cfg.market_limit)
   if (!shown.length) return '市场里还没有人，先 /打工 赚点金币吧'
-  const rows = shown.map((p) => ({ id: p.id, name: nameOf(p), quote: liveValue(p, game.cfg), master: masterName(p), poor: poor.has(p.id) }))
+  const rows = shown.map((p) => ({ id: p.id, name: nameOf(p), base: p.value, quote: liveValue(p, game.cfg), master: masterName(p), poor: poor.has(p.id) }))
   const tip = marketTip(game.cfg)
-  const url = await renderImage(game.ctx, marketHtml(game.session.botId, rows, all.length - shown.length, tip, marketUsage))
+  const url = await renderImage(game.ctx, marketHtml(game.session.botId, rows, all.length - shown.length, tip ? `${marketPricing} · ${tip}` : marketPricing, marketUsage))
   if (url) return { image: { url } }
-  const lines = rows.map((r, i) => `${i + 1}. ${r.name}  💰${r.quote}${r.poor ? ' ⚠贫困' : ''}  👑${r.master || '自由身'}`)
-  const more = all.length > shown.length ? `\n…还有 ${all.length - shown.length} 人没列出` : ''
-  return `✨ 奴隶市场 ✨\n${tip}\n${lines.join('\n')}${more}\n${marketUsage}`
+  const lines = rows.map((r, i) => {
+    const delta = round2(r.quote - r.base)
+    return `${i + 1}. ${r.name}  💰${r.quote} (${delta > 0 ? '+' : ''}${delta})${r.poor ? ' ⚠贫困' : ''}  👑${r.master || '自由身'}`
+  })
+  if (all.length > shown.length) lines.push(`…还有 ${all.length - shown.length} 人没列出`)
+  return ['✨ 奴隶市场 ✨', marketPricing, ...(tip ? [tip] : []), ...lines, marketUsage].join('\n')
 }
 
 /**

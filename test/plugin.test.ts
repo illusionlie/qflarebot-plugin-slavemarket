@@ -165,7 +165,7 @@ async function lastPrize(): Promise<FundPrize | null> {
 /** 市场文字版里的条目（去掉标题、顶上的提示行和最后一行），按编号排 */
 async function marketEntries(who?: Who): Promise<string[]> {
   const lines = text(await cmd('奴隶市场', '', who)).split('\n')
-  return lines.slice(2, -1)
+  return lines.filter((line) => /^\d+\. /.test(line))
 }
 
 /** 这条命令扫了几次全群的贫困线（loadPoor 那条 SQL）。0 次 = 被读闸门挡住、只按主键读了自己那行 */
@@ -461,17 +461,17 @@ describe('余额与实时身价', () => {
     const bob = { id: 'bob', name: '鲍勃' }
 
     expect(await marketEntries()).toEqual([
-      expect.stringMatching(/^1\. 爱丽丝\s+💰100(?:\.00)?\s/),
-      expect.stringMatching(/^2\. 鲍勃\s+💰90(?:\.00)?\s/),
-      expect.stringMatching(/^3\. 转账人\s+💰120(?:\.00)?\s/),
+      expect.stringMatching(/^1\. 爱丽丝\s+💰100 \(0\)\s/),
+      expect.stringMatching(/^2\. 鲍勃\s+💰90 \(-10\)\s/),
+      expect.stringMatching(/^3\. 转账人\s+💰120 \(\+20\)\s/),
     ])
     expect(text(await cmd('银行信息', '', bob))).toContain('当前身价：90金币')
 
     expect(text(await cmd('转账', '1500', { id: 'donor', name: '转账人', at: [bob] }))).toContain('成功转账1500金币给鲍勃')
     expect(await marketEntries()).toEqual([
-      expect.stringMatching(/^1\. 爱丽丝\s+💰100(?:\.00)?\s/),
-      expect.stringMatching(/^2\. 鲍勃\s+💰120(?:\.00)?\s/),
-      expect.stringMatching(/^3\. 转账人\s+💰101(?:\.00)?\s/),
+      expect.stringMatching(/^1\. 爱丽丝\s+💰100 \(0\)\s/),
+      expect.stringMatching(/^2\. 鲍勃\s+💰120 \(\+20\)\s/),
+      expect.stringMatching(/^3\. 转账人\s+💰101 \(\+1\)\s/),
     ])
     const bank = text(await cmd('银行信息', '', bob))
     expect(bank).toContain('基础身价：100金币')
@@ -625,7 +625,8 @@ describe('买卖', () => {
     expect((await player('bob')).value).toBe(110)
   })
 
-  it('市场文字版：按身价从高到低编号，只有贫困线里的人带标记', async () => {
+  it('市场文字版：手续费和贫困提示另起一行，保留基础身价编号和贫困标记', async () => {
+    config.purchase_tax_rate = 0.2
     await give('alice', 100, '爱丽丝')
     await give('bob', 0, '鲍勃', { value: 95 })
     await give('carol', 0, '卡罗尔', { value: 90 })
@@ -633,36 +634,32 @@ describe('买卖', () => {
     await give('eve', 0, '伊芙', { value: 70 })
     const lines = text(await cmd('奴隶市场')).split('\n')
     expect(lines[0]).toBe('✨ 奴隶市场 ✨')
-    expect(lines[1]).toContain('编号按基础身价从高到低排')
-    expect(lines[1]).toContain('按购买时的当前身价结算')
-    expect(lines[1]).toContain('另付 10% 手续费进群奖池')
-    expect(lines[1]).toContain('贫困线的人不能购买奴隶')
+    expect(lines[1]).toBe('编号按基础身价从高到低排 · 显示当前身价，按购买时的当前身价结算')
+    expect(lines[2]).toBe('另付 20% 手续费进群奖池 · ⚠贫困线的人不能购买奴隶')
     expect(lines.at(-1)).toBe('按编号购买：/购买奴隶 编号；也可 /购买奴隶 @群友')
-    const entries = lines.slice(2, -1)
+    const entries = lines.slice(3, -1)
     expect(entries).toHaveLength(5)
-    expect(entries[0]).toMatch(/^1\. 爱丽丝\s+💰100\s+👑自由身$/)
+    expect(entries[0]).toMatch(/^1\. 爱丽丝\s+💰100 \(0\)\s+👑自由身$/)
     // 只有 100 恰好等于零余额初始价；其余 4 个只取最低的 3 个：95 的不在贫困线里
-    expect(entries[1]).toMatch(/^2\. 鲍勃\s+💰95\s+👑自由身$/)
-    expect(entries[2]).toMatch(/^3\. 卡罗尔\s+💰90 ⚠贫困/)
-    expect(entries[3]).toMatch(/^4\. 戴夫\s+💰80 ⚠贫困/)
-    expect(entries[4]).toMatch(/^5\. 伊芙\s+💰70 ⚠贫困/)
+    expect(entries[1]).toMatch(/^2\. 鲍勃\s+💰95 \(0\)\s+👑自由身$/)
+    expect(entries[2]).toMatch(/^3\. 卡罗尔\s+💰90 \(0\) ⚠贫困/)
+    expect(entries[3]).toMatch(/^4\. 戴夫\s+💰80 \(0\) ⚠贫困/)
+    expect(entries[4]).toMatch(/^5\. 伊芙\s+💰70 \(0\) ⚠贫困/)
   })
 
   it('市场顶部提示：贫困线关着就不提贫困线', async () => {
     config.poverty_count = 0
     await give('alice', 100, '爱丽丝')
-    const tip = text(await cmd('奴隶市场')).split('\n')[1]
-    expect(tip).toContain('另付 10% 手续费进群奖池')
-    expect(tip).not.toContain('贫困线')
+    const tip = text(await cmd('奴隶市场')).split('\n')[2]
+    expect(tip).toBe('另付 10% 手续费进群奖池')
   })
 
   it('市场顶部提示：手续费配成 0 就不提手续费，购买也不入池', async () => {
     config.purchase_tax_rate = 0
     await give('alice', 1000)
     await give('bob', 0, '鲍勃')
-    const tip = text(await cmd('奴隶市场')).split('\n')[1]
-    expect(tip).toContain('贫困线的人不能购买奴隶')
-    expect(tip).not.toContain('手续费')
+    const tip = text(await cmd('奴隶市场')).split('\n')[2]
+    expect(tip).toBe('⚠贫困线的人不能购买奴隶')
     const [s, rows] = await run('购买奴隶', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
     expect(text(s)).toMatch(/花费了100\.00金币.*还剩900\.00金币/)
     expect(rows).toBe(2) // 没有税就不碰奖池那一行
@@ -835,8 +832,8 @@ describe('贫困线', () => {
     await give('s1', 0, '一号', { master: 'alice', data: { boughtAt: 1 } }) // 90，虽然最低但豁免
     const spectator = { id: 'spectator' }
     const before = await marketEntries(spectator) // 用旁观者查询，不触发爱丽丝的跑路判定。
-    expect(before.find((line) => line.includes('爱丽丝'))).toContain('💰110 ⚠贫困')
-    expect(before.find((line) => line.includes('一号'))).toMatch(/💰90\s+👑爱丽丝$/)
+    expect(before.find((line) => line.includes('爱丽丝'))).toContain('💰110 (+10) ⚠贫困')
+    expect(before.find((line) => line.includes('一号'))).toMatch(/💰90 \(-10\)\s+👑爱丽丝$/)
     expect(raw('s1')?.master).toBe('alice')
 
     expect(text(await cmd('转账', '500', { id: 'donor', name: '转账人', at: [{ id: 'alice', name: '爱丽丝' }] }))).toContain('成功转账500金币给爱丽丝')
@@ -846,7 +843,7 @@ describe('贫困线', () => {
     expect(text(owned)).not.toMatch(/垫底|跑路/)
     expect(rows).toBe(0)
     expect(raw('s1')?.master).toBe('alice')
-    expect((await marketEntries()).find((line) => line.includes('鲍勃'))).toContain('💰115 ⚠贫困')
+    expect((await marketEntries()).find((line) => line.includes('鲍勃'))).toContain('💰115 (+15) ⚠贫困')
   })
 
   it('贫困的人名下奴隶在下一条命令时跑路：消息在最前面，奴隶变成自由身，只写奴隶那几行', async () => {
