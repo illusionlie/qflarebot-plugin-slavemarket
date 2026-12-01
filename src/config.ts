@@ -108,7 +108,10 @@ export interface Config {
   reset_base_value: number
   /** 身价下限 */
   min_value: number
-  /** 贫困线：本期身价低于初始身价的人里排最后这么多位；0 = 关闭 */
+  balance_value_threshold: number
+  balance_value_slope: number
+  balance_value_cap: number
+  /** 贫困线：排除默认实时身价后，本期身价排最后这么多位；0 = 关闭 */
   poverty_count: number
 
   /** 群奖池分给身价榜第 1 / 2 / 3 名的比例（大于 0 的先归一化） */
@@ -240,9 +243,12 @@ export const configSchema = {
     reset_keep_nickname: { type: 'boolean', title: '重置时保留昵称', default: true },
     reset_base_value: int('重置后的基础身价', 100, { minimum: 0 }),
     min_value: int('身价下限', 10, { minimum: 0 }),
+    balance_value_threshold: num('实时身价的金币余额基准', 500, { minimum: 0 }),
+    balance_value_slope: num('与基准每差 1 金币，实时身价变动多少', 0.02, { minimum: 0, description: '设为 0 关闭余额浮动' }),
+    balance_value_cap: num('余额浮动的加减上限', 20, { minimum: 0, description: '加减绝对值均不超过此数；设为 0 关闭余额浮动' }),
     poverty_count: int('贫困线人数', 3, {
       minimum: 0,
-      description: '本期身价低于初始身价的人里排最后 N 位（并列都算）：不能购买奴隶，名下的奴隶会跑路。0 = 关闭',
+      description: '排除等于新人默认实时身价的人，再取本期倒数 N 位（并列都算）：不能购买奴隶，名下的奴隶会跑路。0 = 关闭',
     }),
 
     fund_payout_top1: num('群奖池发给身价榜第 1 名的比例', 0.5, { minimum: 0 }),
@@ -270,7 +276,7 @@ export const configSchema = {
       description: '打工报告、一键训练、排行榜、市场、帮助等用内置 T2I 插件渲染成图；关掉或渲染失败时发文字',
       default: true,
     },
-    market_limit: int('奴隶市场最多展示几人（按身价从高到低）', 100, { minimum: 1, maximum: 300 }),
+    market_limit: int('奴隶市场最多展示几人（按基础身价从高到低）', 100, { minimum: 1, maximum: 300 }),
     prune_weeks: int('清理多少周没玩过的玩家数据（0 = 不清理）', 4, { minimum: 0 }),
   },
 }

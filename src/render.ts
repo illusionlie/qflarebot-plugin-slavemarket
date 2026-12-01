@@ -175,19 +175,21 @@ th{background:#3498db;color:#fff}
 export interface MarketRow {
   id: string
   name: string
-  value: number
+  quote: number
   master: string
   /** 在贫困线里：不能购买奴隶，卡片上标出来 */
   poor?: boolean
 }
 
-/** `tip` 是顶上那行说明（手续费进奖池、贫困线不能买），文字版用同一句 */
-export function marketHtml(botId: string, rows: MarketRow[], hidden: number, tip: string): string {
+/** 市场规则和购买用法与文字版共用 */
+export function marketHtml(botId: string, rows: MarketRow[], hidden: number, tip: string, usage: string): string {
   const css = `
 html{background:linear-gradient(45deg,#f8f9fa 0%,#e9ecef 100%)}
 body{padding:30px 24px;color:#2B2C34}
 h1{color:#7F5AF0;font-size:44px;letter-spacing:-1px;margin:0 0 6px;text-align:center}
-.tip{text-align:center;color:#666;font-size:20px;margin:0 0 50px}
+.tip,.usage{text-align:center;color:#555;font-size:20px}
+.tip{margin:0 0 6px}
+.usage{margin:0 0 50px}
 .cards{display:grid;grid-template-columns:repeat(5,1fr);gap:50px 20px}
 .card{background:#fff;border-radius:18px;padding:0 14px 14px;box-shadow:0 4px 12px rgba(0,0,0,.1);position:relative}
 .no{position:absolute;top:10px;left:12px;font-weight:bold;color:#7F5AF0;font-size:20px}
@@ -200,11 +202,11 @@ h1{color:#7F5AF0;font-size:44px;letter-spacing:-1px;margin:0 0 6px;text-align:ce
   const cards = rows
     .map(
       (r, i) => `<div class="card"><span class="no">${i + 1}</span><img class="avatar" src="${esc(avatar(botId, r.id))}">
-<div class="row">👤 ${esc(r.name)}</div><div class="row status">💰 身价: ${esc(r.value)}</div><div class="row master">👑 主人: ${esc(r.master || '自由身')}</div>${r.poor ? '<div class="row poor">⚠ 贫困线：不能购买奴隶</div>' : ''}</div>`,
+<div class="row">👤 ${esc(r.name)}</div><div class="row status">💰 当前身价: ${esc(r.quote)}</div><div class="row master">👑 主人: ${esc(r.master || '自由身')}</div>${r.poor ? '<div class="row poor">⚠ 贫困线：不能购买奴隶</div>' : ''}</div>`,
     )
     .join('')
   const more = hidden > 0 ? `<p class="more">还有 ${hidden} 人没列出</p>` : ''
-  return page(css, `<h1>✨ 奴隶市场 ✨</h1><p class="tip">${esc(tip)}</p><div class="cards">${cards}</div>${more}`, 'wide')
+  return page(css, `<h1>✨ 奴隶市场 ✨</h1><p class="tip">${esc(tip)}</p><p class="usage">${esc(usage)}</p><div class="cards">${cards}</div>${more}`, 'wide')
 }
 
 // ─── 上周排行榜（上游是连发 6 条文字，这里合成一张） ─────────────────────────

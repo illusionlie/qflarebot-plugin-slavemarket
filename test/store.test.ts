@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultConfig } from '../src/config.js'
-import { type Bank, type PlayerRow, randInt, settleInterest, toPlayer } from '../src/model.js'
+import { type Bank, type PlayerRow, defaultLiveValue, liveValue, randInt, settleInterest, toPlayer } from '../src/model.js'
 import { colorOf, parseBet, parseRound, presetBets } from '../src/commands/roulette.js'
 import { marketOrder } from '../src/commands/trade.js'
 import {
@@ -62,6 +62,16 @@ describe('周序号', () => {
 })
 
 describe('model 的纯函数', () => {
+  it('实时身价按到账余额双向浮动，封顶、保留两位小数并守住身价下限', () => {
+    expect(defaultLiveValue(cfg)).toBe(90)
+    const quote = (currency: number, value = 100) => liveValue({ value, currency }, cfg)
+    expect([quote(0), quote(499), quote(500), quote(501), quote(1500), quote(3000)]).toEqual([90, 99.98, 100, 100.02, 120, 120])
+    expect(quote(500.76)).toBe(100.02)
+    expect(quote(0, 13)).toBe(10)
+    expect(liveValue({ value: 100, currency: 0 }, { ...cfg, balance_value_threshold: 3000 })).toBe(80)
+    expect(liveValue({ value: 100, currency: 0 }, { ...cfg, balance_value_slope: 0 })).toBe(100)
+    expect(liveValue({ value: 100, currency: 0 }, { ...cfg, balance_value_cap: 0 })).toBe(100)
+  })
   it('settleInterest：interestAt 坏掉时不动 bank，不会把 accrued 带成 NaN', () => {
     for (const interestAt of [Number.NaN, undefined, 'yesterday', Number.POSITIVE_INFINITY]) {
       const bank: Bank = { level: 1, limit: 1000, upgradePrice: 100, interestAt: interestAt as never, interestBase: 1000, accrued: 5 }
@@ -213,42 +223,40 @@ describe('savePlayers', () => {
 })
 
 describe('贫困线', () => {
-  const p = (id: string, value: number) => ({ id, value })
+  const p = (id: string, value: number, currency = 0) => ({ id, value, currency })
   const names = (s: Set<string>) => [...s].sort()
 
-  it('没人跌破初始身价就是空集；正好等于初始身价的不算跌破', () => {
-    expect(poorOf([p('a', 100), p('b', 100), p('c', 150)], cfg).size).toBe(0)
-    expect(names(poorOf([p('a', 100), p('b', 99.99), p('c', 100)], cfg))).toEqual(['b'])
+  it('排除恰好等于新人实时身价的人，高于该值的人也可能垫底', () => {
+    const one = { ...cfg, poverty_count: 1 }
+    expect(poorOf([p('a', 100), p('b', 90, 500)], one).size).toBe(0)
+    expect(names(poorOf([p('a', 100), p('b', 100, 1000), p('c', 100, 1500)], one))).toEqual(['b'])
   })
 
-  it('跌破的不足 N 个时全算', () => {
-    expect(names(poorOf([p('a', 95), p('b', 80), p('c', 100), p('d', 120)], cfg))).toEqual(['a', 'b'])
+  it('不足 N 个非默认价玩家时全算', () => {
+    expect(names(poorOf([p('a', 95), p('b', 80), p('c', 100), p('d', 120)], cfg))).toEqual(['a', 'b', 'd'])
   })
 
-  it('取身价最低的 N 个定门槛：门槛以内的是贫困线，和门槛并列的都算，再高的不算', () => {
-    // 跌破的：50 60 70 70 80 90，N = 3 → 第 3 低的是 70
-    const players = [p('a', 90), p('b', 70), p('c', 50), p('d', 80), p('e', 60), p('f', 70), p('g', 100)]
+  it('取实际身价最低的 N 个定门槛，和末位并列的都算', () => {
+    const players = [p('a', 100), p('b', 70), p('c', 50), p('d', 80), p('e', 60), p('f', 40, 1500), p('g', 120)]
     expect(names(poorOf(players, cfg))).toEqual(['b', 'c', 'e', 'f'])
-    // 只跌破 4 个时，最高的那个（95）不在贫困线里
-    expect(names(poorOf([p('a', 95), p('b', 90), p('c', 80), p('d', 70), p('e', 100)], cfg))).toEqual(['b', 'c', 'd'])
   })
 
   it('poverty_count = 0 关闭', () => {
     expect(poorOf([p('a', 1), p('b', 2)], { ...cfg, poverty_count: 0 }).size).toBe(0)
   })
 
-  it('loadPoor 只看本期身价低于初始身价的行', async () => {
+  it('loadPoor 只看本期，旧版单列的存款也计入实时身价', async () => {
     const g = await group()
-    const ps = await loadPlayers(db, G, ['a', 'b', 'c', 'd'], g.season, cfg)
-    ps.get('a')!.value = 50
-    ps.get('b')!.value = 60
+    const active = { ...cfg, poverty_count: 1 }
+    const ps = await loadPlayers(db, G, ['a', 'b', 'c'], g.season, active)
+    ps.get('b')!.value = 110
     ps.get('c')!.value = 95
-    ps.get('d')!.value = 100
     await savePlayers(db, G, g, [...ps.values()], WED)
-    expect([...(await loadPoor(db, G, g.season, cfg))].sort()).toEqual(['a', 'b', 'c'])
-    // 旧一期的行不算本期的人
-    expect((await loadPoor(db, G, g.season + 1, cfg)).size).toBe(0)
-    expect((await loadPoor(db, G, g.season, { ...cfg, poverty_count: 0 })).size).toBe(0)
+    expect([...(await loadPoor(db, G, g.season, active)).keys()]).toEqual(['c'])
+    db.sqlite.prepare('UPDATE p_slavemarket_players SET data = ? WHERE group_id = ? AND user_id = ?').run(JSON.stringify({ bank: { balance: 1500 } }), G, 'c')
+    expect([...(await loadPoor(db, G, g.season, active)).keys()]).toEqual(['b'])
+    expect((await loadPoor(db, G, g.season + 1, active)).size).toBe(0)
+    expect((await loadPoor(db, G, g.season, { ...active, poverty_count: 0 })).size).toBe(0)
   })
 })
 

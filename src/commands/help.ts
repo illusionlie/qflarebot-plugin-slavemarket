@@ -1,16 +1,17 @@
 import type { Config } from '../config.js'
 import type { Game, GameReply } from '../game.js'
-import { round2 } from '../model.js'
+import { defaultLiveValue, round2 } from '../model.js'
 import { type HelpGroup, helpHtml, renderImage } from '../render.js'
 import { everyText } from '../time.js'
 
 const pct = (rate: number) => `${round2(rate * 100)}%`
 
 /**
- * 规则说明：数字都从配置里取，面板改了这里跟着变。
- * 贫困线只在开着（poverty_count > 0）时才提；配成 0 就别说有这回事
+ * 规则说明：数值随面板配置变化；贫困线关了就不显示该条规则。
  */
 function rules(cfg: Config): HelpGroup {
+  const freshValue = defaultLiveValue(cfg)
+  const valueAdjustment = `浮动额 =（金币余额 − ${cfg.balance_value_threshold}）× ${cfg.balance_value_slope}，最多上浮或下浮 ${cfg.balance_value_cap}；系数或上限为 0 时不浮动`
   const items: HelpGroup['items'] = [
     { emoji: '💰', command: '金币就是银行余额', desc: '不用存取款，身上的金币直接按下面的银行规则计息' },
     {
@@ -24,26 +25,31 @@ function rules(cfg: Config): HelpGroup {
       desc: `每级 ${pct(cfg.bank_protect_per_level)}，上限 ${pct(cfg.bank_protect_max)}。被抢时按防盗率少损失。/升级信用 花金币提升`,
     },
     {
+      emoji: '📈',
+      command: '实时身价',
+      desc: `实时身价 = 基础身价 + 余额浮动额，最低 ${cfg.min_value}。${valueAdjustment}。初始基础身价 ${cfg.reset_base_value}，余额为 0 时的初始实时身价是 ${freshValue}。市场和银行信息显示实时身价，市场仍按基础身价编号。余额浮动不改基础身价，打工收入仍按基础身价算`,
+    },
+    {
       emoji: '🛒',
       command: '购买',
-      desc: `价格 = 对方身价，另付 ${pct(cfg.purchase_tax_rate)} 手续费进群奖池；被买的人身价${cfg.purchase_value_change < 0 ? '下降' : '上涨'} ${pct(Math.abs(cfg.purchase_value_change))}`,
+      desc: `价格 = 对方在本次交易扣款前的实时身价，另付 ${pct(cfg.purchase_tax_rate)} 手续费进群奖池；被买的人基础身价${cfg.purchase_value_change < 0 ? '下降' : '上涨'} ${pct(Math.abs(cfg.purchase_value_change))}`,
     },
     {
       emoji: '🔓',
       command: '赎身',
-      desc: `${1 + cfg.buyback_premium_rate} 倍身价买回自己，身价 +${pct(cfg.buyback_value_bonus)}；主人只得 ${cfg.buyback_master_rate} 倍身价，多付的进群奖池`,
+      desc: `${1 + cfg.buyback_premium_rate} 倍实时身价买回自己，基础身价 +${pct(cfg.buyback_value_bonus)}；按自己扣款前的实时身价算，主人得该身价的 ${cfg.buyback_master_rate} 倍（不超过赎身总额），余款进群奖池`,
     },
     {
       emoji: '👨‍💻',
-      command: '打工涨身价',
-      desc: `每次打工身价 +${pct(cfg.work_value_gain_rate)}（至少 +${cfg.work_value_min_gain}），这是身价的主要来源。奴隶打工的收入主人拿 ${pct(cfg.work_owner_share)}、其余归奴隶；一成的概率搞砸，奴隶身价 -${cfg.work_fail_value_loss}`,
+      command: '打工涨基础身价',
+      desc: `每次打工基础身价 +${pct(cfg.work_value_gain_rate)}（至少 +${cfg.work_value_min_gain}），这是基础身价的主要来源。奴隶打工的收入主人拿 ${pct(cfg.work_owner_share)}、其余归奴隶；一成的概率搞砸，奴隶基础身价 -${cfg.work_fail_value_loss}`,
     },
   ]
   if (cfg.poverty_count > 0) {
     items.push({
       emoji: '⚠️',
       command: '贫困线',
-      desc: `本期身价低于初始身价（${cfg.reset_base_value}）的人里排最后 ${cfg.poverty_count} 位（并列都算）：不能购买奴隶、名下的奴隶会跑路；主人在贫困线里的奴隶也趁机跑掉`,
+      desc: `在本期玩家中，先排除实时身价恰好等于初始值（${freshValue}）的人，再取实时身价最低的 ${cfg.poverty_count} 位（末位并列都算）。高于初始值也可能入线。每条命令开头按当时名单处理：入线的人不能购买奴隶，名下的奴隶会跑路；自己的主人入线时，自己也会自动跑路`,
     })
   }
   items.push(
@@ -51,26 +57,26 @@ function rules(cfg: Config): HelpGroup {
     {
       emoji: '🦹',
       command: '抢劫',
-      desc: `抢到的钱按对方的防盗率打折。可以 @ 自己的主人下手，赃款 ×${cfg.rob_master_loot_multi}。这是拼命的买卖：抢到了自己也掉身价（-${pct(cfg.rob_success_value_loss)}）；失败罚钱进群奖池，拿不出钱就掉身价（-${pct(cfg.rob_fail_value_loss)}）`,
+      desc: `抢到的钱按对方的防盗率打折。可以 @ 自己的主人下手，赃款 ×${cfg.rob_master_loot_multi}。这是拼命的买卖：抢到了自己也掉基础身价（-${pct(cfg.rob_success_value_loss)}）；失败罚钱进群奖池，拿不出钱就掉基础身价（-${pct(cfg.rob_fail_value_loss)}）`,
     },
     {
       emoji: '🎲',
       command: '轮盘',
       desc: `押红、黑（各 18/37）或绿（开出 0，1/37）：押中红 / 黑返 ${cfg.roulette_red_black_payout} 倍、押中绿返 ${cfg.roulette_green_payout} 倍（含本金），没押中注就没了。一注 ${cfg.roulette_min_bet}–${cfg.roulette_max_bet} 金币，冷却 ${everyText(cfg.roulette_cooldown)}${
         cfg.roulette_tax_rate > 0 ? `，赢的钱抽 ${pct(cfg.roulette_tax_rate)} 进群奖池` : ''
-      }。不影响身价和主仆关系`,
+      }。不改变基础身价或主仆关系`,
     },
     {
       emoji: '🎁',
       command: '群奖池',
       desc: `购买手续费、赎身溢价、转账手续费、抢劫失败的罚金、${
         cfg.roulette_tax_rate > 0 ? '轮盘赢钱的抽成、' : ''
-      }决斗参赛费里没作为奖励发回的部分都进群奖池。每周换期时按身价榜前三 ${pct(cfg.fund_payout_top1)} / ${pct(cfg.fund_payout_top2)} / ${pct(cfg.fund_payout_top3)} 发放，发 /领取利息 领取`,
+      }决斗参赛费里没作为奖励发回的部分都进群奖池。换期时按当时实时身价榜前三 ${pct(cfg.fund_payout_top1)} / ${pct(cfg.fund_payout_top2)} / ${pct(cfg.fund_payout_top3)} 发放，发 /领取利息 领取`,
     },
     {
       emoji: '🔄',
       command: '每周重置',
-      desc: '到点后本群第一条命令开启新的一周：金币、奴隶关系、身价、信用等级全部回到初始值，上期排行榜和奖池结算可以回看。关掉每周重置时，奖池只在 /手动奴隶重置 时结算',
+      desc: '到点后本群第一条命令先结算上期实时身价榜和奖池，再开启新的一期：金币、奴隶关系、基础身价、信用等级全部回到初始值。上期榜单和奖池结算可以回看。关掉每周重置时，奖池只在 /手动奴隶重置 时结算',
     },
   )
   return { title: '规则说明', items }
@@ -84,25 +90,25 @@ const COMMANDS: HelpGroup[] = [
   {
     title: '基础功能',
     items: [
-      { emoji: '📊', command: '/奴隶市场', desc: '查看奴隶身价以及他的主人等信息', example: '/奴隶市场' },
-      { emoji: '🛒', command: '/购买奴隶 @群友 或 市场编号', desc: '按身价购买，另付手续费进群奖池，被买的人身价下降', example: '/购买奴隶 @小明 或 /购买奴隶 3' },
-      { emoji: '🔍', command: '/我的奴隶', desc: '查看自己的金币、身价、银行和奴隶信息（带序号）', example: '/我的奴隶' },
-      { emoji: '👨‍💻', command: '/打工', desc: '赚金币并涨身价；有奴隶派奴隶去，收入和奴隶分成', example: '/打工' },
+      { emoji: '📊', command: '/奴隶市场', desc: '查看玩家的实时身价和主人；市场编号仍按基础身价排列', example: '/奴隶市场' },
+      { emoji: '🛒', command: '/购买奴隶 @群友 或 市场编号', desc: '按实时身价购买，另付手续费进群奖池', example: '/购买奴隶 @小明 或 /购买奴隶 3' },
+      { emoji: '🔍', command: '/我的奴隶', desc: '查看自己的金币、基础身价、实时身价、银行和奴隶信息（带序号）', example: '/我的奴隶' },
+      { emoji: '👨‍💻', command: '/打工', desc: '赚金币并涨基础身价；有奴隶派奴隶去，收入和奴隶分成', example: '/打工' },
       { emoji: '🦹', command: '/抢劫 [@群友]', desc: '抢别人的金币，不 @ 就随机挑一个；自己的主人也能抢，赃款打折', example: '/抢劫 或 /抢劫 @小明' },
     ],
   },
   {
     title: '奴隶管理',
     items: [
-      { emoji: '💰', command: '/赎身', desc: '花身价加溢价买回自己，赎身后身价上涨，多付的进群奖池', example: '/赎身' },
+      { emoji: '💰', command: '/赎身', desc: '按扣款前的实时身价加溢价买回自己，赎身后基础身价上涨，多付的进群奖池', example: '/赎身' },
       { emoji: '🕊️', command: '/放生奴隶 序号 或 @群友', desc: '放生指定的奴隶，解除其主仆关系', example: '/放生奴隶 1' },
     ],
   },
   {
     title: '竞技系统',
     items: [
-      { emoji: '⚔️', command: '/决斗 我的奴隶序号 对手', desc: '让你的奴隶与其他奴隶决斗，败者身价下降，参赛费没发回的部分进群奖池；对手可以 @，也可以是你另一个奴隶的序号', example: '/决斗 1 @小明' },
-      { emoji: '🏆', command: '/参加排位赛 序号', desc: '让奴隶参加排位赛，提升段位获得奖励；身价越高越容易赢', example: '/参加排位赛 1' },
+      { emoji: '⚔️', command: '/决斗 我的奴隶序号 对手', desc: '让你的奴隶与其他奴隶决斗，败者基础身价下降，参赛费没发回的部分进群奖池；对手可以 @，也可以是你另一个奴隶的序号', example: '/决斗 1 @小明' },
+      { emoji: '🏆', command: '/参加排位赛 序号', desc: '让奴隶参加排位赛，提升段位获得奖励；基础身价越高越容易赢', example: '/参加排位赛 1' },
       { emoji: '📊', command: '/排位赛', desc: '查看自己奴隶的段位和分数', example: '/排位赛' },
     ],
   },
@@ -116,7 +122,7 @@ const COMMANDS: HelpGroup[] = [
     title: '银行系统',
     items: [
       { emoji: '⭐', command: '/升级信用', desc: '升级银行信用等级，提升计息额度和防盗率', example: '/升级信用 或 /一键升级信用' },
-      { emoji: '📊', command: '/银行信息', desc: '查看余额、计息额度、防盗率、利息和群奖池', example: '/银行信息' },
+      { emoji: '📊', command: '/银行信息', desc: '查看余额、实时身价、计息额度、防盗率、利息和群奖池', example: '/银行信息' },
       { emoji: '💵', command: '/领取利息', desc: '领取银行利息和上周群奖池的奖金（也可以发 /领取奖金）', example: '/领取利息' },
       { emoji: '💸', command: '/转账 金额 @群友', desc: '向指定用户转账，收取手续费（进群奖池）', example: '/转账 500 @小明' },
     ],
@@ -124,7 +130,7 @@ const COMMANDS: HelpGroup[] = [
   {
     title: '排行榜',
     items: [
-      { emoji: '🏆', command: '/奴隶身价排行榜', desc: '查看群内奴隶的身价排行榜', example: '/奴隶身价排行榜' },
+      { emoji: '🏆', command: '/奴隶身价排行榜', desc: '查看本期实时身价榜，按实时身价排名', example: '/奴隶身价排行榜' },
       { emoji: '💰', command: '/奴隶资金排行榜', desc: '查看群内奴隶的金币排行榜', example: '/奴隶资金排行榜' },
       { emoji: '📅', command: '/上周排行榜', desc: '查看上周的金币、身价、奴隶数量、信用等级排行和群奖池结算', example: '/上周排行榜' },
     ],

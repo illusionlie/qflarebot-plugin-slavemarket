@@ -1,6 +1,6 @@
 import type { CommandInput, OutgoingMessage, PluginContext, ScopedDB, Session } from '@qqbot/sdk'
 import type { Config } from './config.js'
-import { type Player, nameOf, touchBank } from './model.js'
+import { type Player, defaultLiveValue, liveValue, nameOf, touchBank } from './model.js'
 import { type GroupState, addFund, isCurrentSeason, loadPlayers, loadPoor, loadSeason, loadSlaves, savePlayers } from './store.js'
 import { type Mentioned, mentionDiagnostics, mentionedUsers } from './targets.js'
 import { recapText } from './boards.js'
@@ -20,12 +20,8 @@ export interface Game {
   mentions: Mentioned[]
   /** 读玩家；自己和被 @ 的人顺手换上消息里带的最新昵称（只在这个人被写回时才落库） */
   load(ids: string[]): Promise<Map<string, Player>>
-  /**
-   * 本群这一期的贫困线（store.ts 的 poorOf）。同一条命令里多次调用只查一次，mutate 重试时也复用：
-   * 命令里用得着它的地方都在改身价之前，并发请求造成的偏差是无害的。
-   * 传了 `value` 且不低于初始身价时不用查：贫困线里的人身价一定低于初始身价
-   */
-  poorSet(value?: number): Promise<Set<string>>
+  /** 贫困线（store.ts 的 poorOf）。传入的玩家都免评时不查；同一命令内复用，写入或冲突后清空。 */
+  poorSetFor(...players: Player[]): Promise<ReadonlyMap<string, number>>
   /**
    * 读 → 算 → 写回。写回带版本号校验，中途被别人改过就重读重算（最多 3 次）。
    * `fn` 返回要写回的人和结果；什么都没改就给空数组，不产生写入。
@@ -36,6 +32,8 @@ export interface Game {
 
 export interface Mutation<T> {
   save: Player[]
+  /** 依赖了另一行的判定，也校验该行版本，但不写回。 */
+  check?: Pick<Player, 'id' | 'ver'>
   result: T
   /** 这次操作进群奖池的钱（手续费、罚金……）。写回成功后才入池 */
   tax?: number
@@ -55,7 +53,7 @@ export function noTarget(game: Game, reply: string): string {
 }
 
 const ATTEMPTS = 3
-const NO_POOR: Set<string> = new Set()
+const NO_POOR: ReadonlyMap<string, number> = new Map()
 
 function createGame(session: Session, ctx: PluginContext<Config>, group: GroupState, now: number): Game {
   const groupId = session.targetId
@@ -63,7 +61,7 @@ function createGame(session: Session, ctx: PluginContext<Config>, group: GroupSt
   const names = new Map<string, string>()
   for (const m of mentions) if (m.username) names.set(m.id, m.username)
   if (session.userName) names.set(session.userId, session.userName)
-  let poor: Promise<Set<string>> | undefined
+  let poor: Promise<ReadonlyMap<string, number>> | undefined
 
   const game: Game = {
     session,
@@ -84,19 +82,24 @@ function createGame(session: Session, ctx: PluginContext<Config>, group: GroupSt
       }
       return players
     },
-    poorSet(value) {
-      if (value !== undefined && value >= ctx.config.reset_base_value) return Promise.resolve(NO_POOR)
-      poor ??= loadPoor(ctx.db, groupId, group.season, ctx.config)
+    poorSetFor(...players) {
+      const cfg = ctx.config
+      if (cfg.poverty_count <= 0) return Promise.resolve(NO_POOR)
+      const initial = defaultLiveValue(cfg)
+      if (!players.some((p) => p.isCurrent && liveValue(p, cfg) !== initial)) return Promise.resolve(NO_POOR)
+      poor ??= loadPoor(ctx.db, groupId, group.season, cfg)
       return poor
     },
     async mutate(ids, fn) {
       for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
         const players = await game.load(ids)
-        const { save, result, tax, taxFailureResult } = await fn(players)
+        const { save, check, result, tax, taxFailureResult } = await fn(players)
         if (!save.length) return result
         // 余额每次变动都要走这里，所以写回前把上一段的利息结掉、按新余额重新快照计息基数
         for (const p of save) touchBank(p, ctx.config, now)
-        if (!(await savePlayers(ctx.db, groupId, group, save, now))) {
+        const saved = await savePlayers(ctx.db, groupId, group, save, now, check)
+        poor = undefined
+        if (!saved) {
           if (!(await isCurrentSeason(ctx.db, groupId, group.season))) throw new SeasonChanged()
           continue
         }
@@ -126,36 +129,38 @@ function createGame(session: Session, ctx: PluginContext<Config>, group: GroupSt
  */
 async function enforcePoverty(game: Game, out: OutgoingMessage[]): Promise<void> {
   if (game.cfg.poverty_count <= 0) return
-  // 先拿自己的那一行挡掉绝大多数命令：贫困线里的人身价一定低于初始身价，自己和主人的身价都不低就不用扫全群
-  const base = game.cfg.reset_base_value
-  const self = (await game.load([game.userId])).get(game.userId)!
-  if (self.value >= base) {
-    if (!self.master) return
-    if ((await game.load([self.master])).get(self.master)!.value >= base) return
+  let self = (await game.load([game.userId])).get(game.userId)!
+  const owner = self.master ? (await game.load([self.master])).get(self.master)! : undefined
+  const poor = await game.poorSetFor(...(owner ? [self, owner] : [self]))
+
+  if (owner && poor.has(owner.id)) {
+    const master = await game.mutate([game.userId], async (ps) => {
+      const me = ps.get(game.userId)!
+      if (!me.master) return { save: [], result: '' }
+      const currentOwner = (await game.load([me.master])).get(me.master)!
+      const ver = (await game.poorSetFor(currentOwner)).get(currentOwner.id)
+      if (ver === undefined) return { save: [], result: '' }
+      me.master = ''
+      delete me.data.boughtAt
+      return { save: [me], check: { id: currentOwner.id, ver }, result: nameOf(currentOwner) }
+    })
+    if (master) out.push(`你的主人${master}身价在本群垫底，你趁机跑路了，现在是自由身`)
+    // 上一步可能因主人的余额变化而重算排名，接下来用新名单决定自己的事。
+    self = (await game.load([game.userId])).get(game.userId)!
   }
 
-  const poor = await game.poorSet()
-  if (!poor.size) return
-
-  const master = await game.mutate([game.userId], async (ps) => {
+  if (!(await game.poorSetFor(self)).has(self.id)) return
+  const names = await game.mutate([game.userId], async (ps) => {
     const me = ps.get(game.userId)!
-    if (!me.master || !poor.has(me.master)) return { save: [], result: '' }
-    const name = nameOf((await game.load([me.master])).get(me.master)!)
-    me.master = ''
-    delete me.data.boughtAt
-    return { save: [me], result: name }
-  })
-  if (master) out.push(`你的主人${master}身价在本群垫底，你趁机跑路了，现在是自由身`)
-
-  if (!poor.has(game.userId)) return
-  const names = await game.mutate([], async () => {
-    const slaves = await loadSlaves(game.db, game.groupId, game.userId, game.group.season, game.cfg)
+    const ver = (await game.poorSetFor(me)).get(me.id)
+    if (ver === undefined) return { save: [], result: '' }
+    const slaves = await loadSlaves(game.db, game.groupId, me.id, game.group.season, game.cfg)
     if (!slaves.length) return { save: [], result: '' }
     for (const s of slaves) {
       s.master = ''
       delete s.data.boughtAt
     }
-    return { save: slaves, result: slaves.map(nameOf).join('、') }
+    return { save: slaves, check: { id: me.id, ver }, result: slaves.map(nameOf).join('、') }
   })
   if (names) out.push(`你的身价在本群垫底（贫困线）：不能购买奴隶，${names}跑路了`)
 }

@@ -1,6 +1,6 @@
 import type { ScopedDB } from '@qqbot/sdk'
 import type { Config } from './config.js'
-import { type Player, type PlayerData, type PlayerRow, bankOf, nameOf, round2, toPlayer } from './model.js'
+import { type Player, type PlayerData, type PlayerRow, bankOf, defaultLiveValue, liveValue, nameOf, round2, toPlayer } from './model.js'
 import { CALENDAR_WEEK, type WeekBoundary, weekIndex } from './time.js'
 
 /**
@@ -85,15 +85,10 @@ export interface Board {
 const BOARD_SIZE = 15
 
 async function buildBoard(db: ScopedDB, groupId: string, season: number, startedAt: number, now: number, cfg: Config): Promise<Board> {
-  const rows = await db.all<PlayerRow>(
-    'SELECT user_id, season, ver, nickname, currency, value, master, data FROM {players} WHERE group_id = ? AND season = ?;',
-    groupId,
-    season,
-  )
-  const players = rows.map((r) => toPlayer(r, r.user_id, season, cfg))
+  const players = await loadGroupPlayers(db, groupId, season, cfg, true)
   const slaveCount = new Map<string, number>()
   for (const p of players) if (p.master) slaveCount.set(p.master, (slaveCount.get(p.master) ?? 0) + 1)
-  // 同身价按 openid 排，和市场（trade.ts 的 marketOrder）一个口径：榜上第 3 名和市场里排第 3 的才是同一个人
+  // 同分按 openid 排，身价榜与周奖使用同一份排名。
   const top = (key: (p: Player) => number): BoardEntry[] =>
     players
       .map((p) => ({ id: p.id, name: nameOf(p), n: key(p) }))
@@ -109,7 +104,7 @@ async function buildBoard(db: ScopedDB, groupId: string, season: number, started
     endedAt: now,
     playerCount: players.length,
     currency: top((p) => p.currency),
-    value: top((p) => p.value),
+    value: top((p) => liveValue(p, cfg)),
     slaves: top((p) => slaveCount.get(p.id) ?? 0).filter((e) => e.n > 0),
     bank,
     prize: null,
@@ -204,32 +199,29 @@ export function addFund(db: ScopedDB, groupId: string, amount: number): Promise<
 // ─── 贫困线 ──────────────────────────────────────────────────────────────────
 
 /**
- * 贫困线：身价低于初始身价的人里排最后 n 个（和第 n 名并列的都算）。
- * n <= 0 或没人跌破初始身价时是空集。纯函数，市场那边已经加载了全群玩家，直接在内存里算
+ * 贫困线：排除默认实时身价后取本期倒数 n 位，和第 n 名并列的都算。
+ * 市场已加载全群玩家，可以直接用其中的本期玩家算，不用再查一次。
  */
-export function poorOf(players: Pick<Player, 'id' | 'value'>[], cfg: Config): Set<string> {
-  const out = new Set<string>()
-  if (cfg.poverty_count <= 0) return out
-  const below = players
-    .filter((p) => p.value < cfg.reset_base_value)
+export function poorOf(players: Pick<Player, 'id' | 'value' | 'currency'>[], cfg: Config): Set<string> {
+  if (cfg.poverty_count <= 0) return new Set()
+  const initial = defaultLiveValue(cfg)
+  const ranked = players
+    .map((p) => ({ id: p.id, value: liveValue(p, cfg) }))
+    .filter((p) => p.value !== initial)
     .sort((a, b) => a.value - b.value || a.id.localeCompare(b.id))
-  // 跌破初始身价的不足 n 个时，他们全都在「最后 n 个」里
-  const edge = below[Math.min(cfg.poverty_count, below.length) - 1]
-  if (!edge) return out
-  for (const p of below) if (p.value <= edge.value) out.add(p.id)
-  return out
+  const edge = ranked[Math.min(cfg.poverty_count, ranked.length) - 1]
+  if (!edge) return new Set()
+  return new Set(ranked.filter((p) => p.value <= edge.value).map((p) => p.id))
 }
 
-/** 本群这一期的贫困线，一条 SQL 取身价低于初始身价的人 */
-export async function loadPoor(db: ScopedDB, groupId: string, season: number, cfg: Config): Promise<Set<string>> {
-  if (cfg.poverty_count <= 0) return new Set()
-  const rows = await db.all<Pick<Player, 'id' | 'value'>>(
-    'SELECT user_id AS id, value FROM {players} WHERE group_id = ? AND season = ? AND value < ?;',
-    groupId,
-    season,
-    cfg.reset_base_value,
-  )
-  return poorOf(rows, cfg)
+export async function loadPoor(db: ScopedDB, groupId: string, season: number, cfg: Config): Promise<Map<string, number>> {
+  if (cfg.poverty_count <= 0) return new Map()
+  const players = await loadGroupPlayers(db, groupId, season, cfg, true)
+  const poor = poorOf(players, cfg)
+  // 保留判定时的版本：跑路写回时可校验被判贫困的人，而不用写那一行。
+  const versions = new Map<string, number>()
+  for (const p of players) if (poor.has(p.id)) versions.set(p.id, p.ver)
+  return versions
 }
 
 // ─── 群与期 ──────────────────────────────────────────────────────────────────
@@ -377,9 +369,11 @@ export async function loadPlayers(db: ScopedDB, groupId: string, ids: string[], 
   return out
 }
 
-/** 本群所有人（市场、排行榜、抢劫随机目标）：旧一期的行照样按刚重置过算 */
-export async function loadGroupPlayers(db: ScopedDB, groupId: string, season: number, cfg: Config): Promise<Player[]> {
-  const rows = await db.all<PlayerRow>(`SELECT ${PLAYER_COLUMNS} FROM {players} WHERE group_id = ? AND season > 0;`, groupId)
+/** 市场、金币榜和抢劫保留旧一期的玩家，按刚重置过算；身价榜与贫困线只看当期。 */
+export async function loadGroupPlayers(db: ScopedDB, groupId: string, season: number, cfg: Config, currentOnly = false): Promise<Player[]> {
+  const rows = currentOnly
+    ? await db.all<PlayerRow>(`SELECT ${PLAYER_COLUMNS} FROM {players} WHERE group_id = ? AND season = ?;`, groupId, season)
+    : await db.all<PlayerRow>(`SELECT ${PLAYER_COLUMNS} FROM {players} WHERE group_id = ? AND season > 0;`, groupId)
   return rows.map((r) => toPlayer(r, r.user_id, season, cfg))
 }
 
@@ -409,21 +403,35 @@ const PER_STATEMENT = 12
  * （包括本来没有的行被先插入），整条一行都不写。没有的行直接插入（UPSERT），不单独建。
  * 超过 PER_STATEMENT 人时分几条，各条之间不是原子的
  */
-export async function savePlayers(db: ScopedDB, groupId: string, group: GroupState, players: Player[], now: number): Promise<boolean> {
+export async function savePlayers(
+  db: ScopedDB,
+  groupId: string,
+  group: GroupState,
+  players: Player[],
+  now: number,
+  /** 只校验这行的版本，不写回。例如跑路时要确认主人仍是判定贫困时的版本。 */
+  check?: Pick<Player, 'id' | 'ver'>,
+): Promise<boolean> {
   if (!players.length) return true
   if (!group.exists) await ensureGroupRow(db, groupId, group)
   const activeWeek = weekIndex(now, CALENDAR_WEEK)
-  for (let i = 0; i < players.length; i += PER_STATEMENT) {
-    const chunk = players.slice(i, i + PER_STATEMENT)
+  const batchSize = check ? PER_STATEMENT - 1 : PER_STATEMENT
+  for (let i = 0; i < players.length; i += batchSize) {
+    const chunk = players.slice(i, i + batchSize)
     const params: unknown[] = [groupId, group.season, activeWeek]
     const rows: string[] = []
     const guards = ['EXISTS (SELECT 1 FROM {groups} WHERE group_id = ?1 AND season = ?2)']
+    const versionGuard = (id: string, ver: string) => `COALESCE((SELECT ver FROM {players} WHERE group_id = ?1 AND user_id = ${id}), 0) = ${ver}`
+    if (check) {
+      params.push(check.id, check.ver)
+      guards.push(versionGuard('?4', '?5'))
+    }
     for (const p of chunk) {
       const base = params.length
       params.push(p.id, p.ver + 1, p.nickname, p.currency, p.value, p.master, JSON.stringify(compact(p.data)), p.ver)
       const n = (k: number) => `?${base + k}`
       rows.push(`(${n(1)}, ${n(2)}, ${n(3)}, ${n(4)}, ${n(5)}, ${n(6)}, ${n(7)})`)
-      guards.push(`COALESCE((SELECT ver FROM {players} WHERE group_id = ?1 AND user_id = ${n(1)}), 0) = ${n(8)}`)
+      guards.push(versionGuard(n(1), n(8)))
     }
     const res = await db.run(
       `WITH v AS (VALUES ${rows.join(', ')})

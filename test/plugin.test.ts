@@ -163,8 +163,8 @@ async function lastPrize(): Promise<FundPrize | null> {
 }
 
 /** 市场文字版里的条目（去掉标题、顶上的提示行和最后一行），按编号排 */
-async function marketEntries(): Promise<string[]> {
-  const lines = text(await cmd('奴隶市场')).split('\n')
+async function marketEntries(who?: Who): Promise<string[]> {
+  const lines = text(await cmd('奴隶市场', '', who)).split('\n')
   return lines.slice(2, -1)
 }
 
@@ -173,7 +173,8 @@ async function poorScans(command: string, who?: Who): Promise<number> {
   const realAll = db.all.bind(db)
   let scans = 0
   db.all = async (sql, ...params) => {
-    if (sql.includes('value < ?')) scans++
+    // 只在不读本期榜的命令里用：它和 loadPoor 共用这条查询。
+    if (sql.endsWith('FROM {players} WHERE group_id = ? AND season = ?;')) scans++
     return realAll(sql, ...params)
   }
   try {
@@ -255,8 +256,12 @@ describe('基本流程', () => {
 })
 
 describe('打工', () => {
+  beforeEach(() => {
+    config.poverty_count = 0 // 这组只验证打工，不让发指令前的跑路改变参与打工的名单。
+  })
+
   it('尊贵的奴隶主没奴隶时收入更高，冷却 60 秒', async () => {
-    config = { ...defaultConfig, slaveowner_users: ['alice'] }
+    config.slaveowner_users = ['alice']
     vi.spyOn(Math, 'random').mockReturnValue(0)
     const s = await cmd('打工')
     // randInt(100, 2000) + randInt(floor(100/10), floor(100/5)) = 100 + 10
@@ -448,13 +453,102 @@ describe('利息与银行', () => {
   })
 })
 
+describe('余额与实时身价', () => {
+  it('转账后市场和银行实时刷新报价，市场编号和基础身价不变', async () => {
+    await give('alice', 500, '爱丽丝')
+    await give('bob', 0, '鲍勃')
+    await give('donor', 2200, '转账人')
+    const bob = { id: 'bob', name: '鲍勃' }
+
+    expect(await marketEntries()).toEqual([
+      expect.stringMatching(/^1\. 爱丽丝\s+💰100(?:\.00)?\s/),
+      expect.stringMatching(/^2\. 鲍勃\s+💰90(?:\.00)?\s/),
+      expect.stringMatching(/^3\. 转账人\s+💰120(?:\.00)?\s/),
+    ])
+    expect(text(await cmd('银行信息', '', bob))).toContain('当前身价：90金币')
+
+    expect(text(await cmd('转账', '1500', { id: 'donor', name: '转账人', at: [bob] }))).toContain('成功转账1500金币给鲍勃')
+    expect(await marketEntries()).toEqual([
+      expect.stringMatching(/^1\. 爱丽丝\s+💰100(?:\.00)?\s/),
+      expect.stringMatching(/^2\. 鲍勃\s+💰120(?:\.00)?\s/),
+      expect.stringMatching(/^3\. 转账人\s+💰101(?:\.00)?\s/),
+    ])
+    const bank = text(await cmd('银行信息', '', bob))
+    expect(bank).toContain('基础身价：100金币')
+    expect(bank).toContain('当前身价：120金币')
+    const personal = text(await cmd('我的奴隶', '', bob))
+    expect(personal).toContain('基础身价: 100')
+    expect(personal).toContain('当前身价: 120')
+    expect(raw('bob')).toMatchObject({ currency: 1500, value: 100 })
+
+    const url = 'https://t2i.example/text2img/data/market.jpeg'
+    const renderUrl = vi.fn<(html: string) => Promise<{ url: string }>>().mockResolvedValue({ url })
+    services = { t2i: { renderUrl } }
+    expect((await cmd('奴隶市场')).replies).toEqual([{ image: { url } }])
+    const html = renderUrl.mock.calls[0]![0]
+    const cards = [...html.matchAll(/class="no">(\d+)<[\s\S]*?👤 ([^<]+)<[\s\S]*?当前身价: ([\d.]+)</g)]
+      .map(([, number, name, quote]) => [number, name, quote])
+    expect(cards).toEqual([['1', '爱丽丝', '100'], ['2', '鲍勃', '120'], ['3', '转账人', '101']])
+    expect(html).toContain('按购买时的当前身价结算')
+    expect(html).toContain('另付 10% 手续费')
+    expect(html).toContain('/购买奴隶 @群友')
+  })
+
+  it('购买和赎身撞上并发余额变化时按最新扣款前报价，分账、奖池都只结算一次', async () => {
+    await give('alice', 2000, '爱丽丝')
+    await give('bob', 500, '鲍勃')
+    for (const id of ['low1', 'low2', 'low3']) await give(id, 0, id, { value: 75 }) // 让买家不落进默认的最低三位
+    const bob = { id: 'bob', name: '鲍勃' }
+
+    // 每次在第一次保存之前模拟别的命令改变了鲍勃的余额，迫使 CAS 失败后重读。
+    const realRun = db.run.bind(db)
+    let concurrentBalance: number | undefined = 1000
+    let conflicts = 0
+    db.run = async (sql, ...params) => {
+      if (concurrentBalance !== undefined && sql.includes('INSERT INTO {players}')) {
+        db.sqlite.prepare('UPDATE p_slavemarket_players SET currency = ?, ver = ver + 1 WHERE group_id = ? AND user_id = ?')
+          .run(concurrentBalance, G, 'bob')
+        concurrentBalance = undefined
+        conflicts++
+      }
+      return realRun(sql, ...params)
+    }
+
+    // 2 号报价原是 100，重试时按余额 1000 报价 110，不能用收到购买款后的 1110 算价。
+    const [buy, buyRows] = await run('购买奴隶', '2')
+    expect(conflicts).toBe(1)
+    expect(text(buy)).toContain('成功购买了鲍勃！花费了110.00金币（手续费11.00进群奖池），还剩1879.00金币')
+    expect(text(buy)).toContain('鲍勃获得了110.00金币，现在拥有1110.00金币，基础身价下降100.00->95.00')
+    expect(raw('bob')).toMatchObject({ master: 'alice', currency: 1110, value: 95 })
+    expect(raw('alice')?.currency).toBe(1879)
+    expect(await fund()).toBe(11)
+    expect(buyRows).toBe(3)
+
+    // 原报价 107.2，重试时按余额 750 报价 100；扣完只剩 600，不能再用那笔余额算主人的分账。
+    concurrentBalance = 750
+    const [redeem, redeemRows] = await run('赎身', '', bob)
+    expect(conflicts).toBe(2)
+    expect(text(redeem)).toContain('成功以150金币买回了自己！')
+    expect(text(redeem)).toContain('你支付的150金币中，100金币归爱丽丝（现在拥有1979金币），50金币进了群奖池')
+    expect(raw('bob')).toMatchObject({ master: '', currency: 600, value: 114 })
+    expect(raw('alice')?.currency).toBe(1979)
+    expect(await fund()).toBe(61)
+    expect(redeemRows).toBe(3)
+  })
+})
+
 describe('买卖', () => {
+  beforeEach(() => {
+    // 这组验证基础身价、购买冷却和分账，不让余额浮动改变测试里的成交价。
+    config.balance_value_slope = 0
+  })
+
   it('@ 群友购买：全款给被买的人，买方另付手续费进群奖池，被买的人身价 ×0.95', async () => {
     await give('alice', 1000)
     await give('bob', 0, '鲍勃')
     const [bought, rows] = await run('购买奴隶', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
     expect(text(bought)).toContain('成功购买了鲍勃！花费了100.00金币（手续费10.00进群奖池），还剩890.00金币')
-    expect(text(bought)).toContain('鲍勃获得了100.00金币，现在拥有100.00金币，身价下降100.00->95.00')
+    expect(text(bought)).toContain('鲍勃获得了100.00金币，现在拥有100.00金币，基础身价下降100.00->95.00')
     expect(await player('bob')).toMatchObject({ master: 'alice', currency: 100, value: 95 })
     expect((await player('alice')).currency).toBe(1000 - 100 - 10)
     expect(await fund()).toBe(10)
@@ -523,7 +617,7 @@ describe('买卖', () => {
   })
 
   it('面板把被买者的身价变化配成正数：文案说「身价上涨」', async () => {
-    config = { ...defaultConfig, purchase_value_change: 0.1 }
+    config.purchase_value_change = 0.1
     await give('alice', 1000)
     await give('bob', 0, '鲍勃')
     const s = await cmd('购买奴隶', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
@@ -539,12 +633,15 @@ describe('买卖', () => {
     await give('eve', 0, '伊芙', { value: 70 })
     const lines = text(await cmd('奴隶市场')).split('\n')
     expect(lines[0]).toBe('✨ 奴隶市场 ✨')
-    expect(lines[1]).toBe('按编号购买 · 手续费 10% 进群奖池 · ⚠贫困线的人不能购买奴隶')
-    expect(lines.at(-1)).toBe('按编号购买：/购买奴隶 编号')
+    expect(lines[1]).toContain('编号按基础身价从高到低排')
+    expect(lines[1]).toContain('按购买时的当前身价结算')
+    expect(lines[1]).toContain('另付 10% 手续费进群奖池')
+    expect(lines[1]).toContain('贫困线的人不能购买奴隶')
+    expect(lines.at(-1)).toBe('按编号购买：/购买奴隶 编号；也可 /购买奴隶 @群友')
     const entries = lines.slice(2, -1)
     expect(entries).toHaveLength(5)
     expect(entries[0]).toMatch(/^1\. 爱丽丝\s+💰100\s+👑自由身$/)
-    // 跌破初始身价的有 4 个，只取最低的 3 个：95 的不在贫困线里
+    // 只有 100 恰好等于零余额初始价；其余 4 个只取最低的 3 个：95 的不在贫困线里
     expect(entries[1]).toMatch(/^2\. 鲍勃\s+💰95\s+👑自由身$/)
     expect(entries[2]).toMatch(/^3\. 卡罗尔\s+💰90 ⚠贫困/)
     expect(entries[3]).toMatch(/^4\. 戴夫\s+💰80 ⚠贫困/)
@@ -552,16 +649,20 @@ describe('买卖', () => {
   })
 
   it('市场顶部提示：贫困线关着就不提贫困线', async () => {
-    config = { ...defaultConfig, poverty_count: 0 }
+    config.poverty_count = 0
     await give('alice', 100, '爱丽丝')
-    expect(text(await cmd('奴隶市场')).split('\n')[1]).toBe('按编号购买 · 手续费 10% 进群奖池')
+    const tip = text(await cmd('奴隶市场')).split('\n')[1]
+    expect(tip).toContain('另付 10% 手续费进群奖池')
+    expect(tip).not.toContain('贫困线')
   })
 
   it('市场顶部提示：手续费配成 0 就不提手续费，购买也不入池', async () => {
-    config = { ...defaultConfig, purchase_tax_rate: 0 }
+    config.purchase_tax_rate = 0
     await give('alice', 1000)
     await give('bob', 0, '鲍勃')
-    expect(text(await cmd('奴隶市场')).split('\n')[1]).toBe('按编号购买 · ⚠贫困线的人不能购买奴隶')
+    const tip = text(await cmd('奴隶市场')).split('\n')[1]
+    expect(tip).toContain('贫困线的人不能购买奴隶')
+    expect(tip).not.toContain('手续费')
     const [s, rows] = await run('购买奴隶', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
     expect(text(s)).toMatch(/花费了100\.00金币.*还剩900\.00金币/)
     expect(rows).toBe(2) // 没有税就不碰奖池那一行
@@ -654,6 +755,12 @@ describe('买卖', () => {
 })
 
 describe('赎身', () => {
+  beforeEach(() => {
+    // 这里专测赎身冷却和固定价分账，不让购买后的余额变化或自动跑路影响准备步骤。
+    config.balance_value_slope = 0
+    config.poverty_count = 0
+  })
+
   it('赎身：1.5 倍身价，主人得 1 倍身价，差额进群奖池，自己身价 ×1.2', async () => {
     await give('alice', 1000)
     await give('bob', 0, '鲍勃')
@@ -661,7 +768,7 @@ describe('赎身', () => {
     await give('bob', 1000, '鲍勃')
     const [s, rows] = await run('赎身', '', { id: 'bob', name: '鲍勃' })
     expect(s.replies).toHaveLength(1) // 不再另收一笔税
-    expect(text(s)).toContain('成功以142.5金币买回了自己！\n现在你的身价是114金币')
+    expect(text(s)).toContain('成功以142.5金币买回了自己！\n现在你的身价是114金币（基础身价）')
     // 付的钱拆成两笔说清楚：主人得 1 倍身价，剩下的进群奖池
     expect(text(s)).toContain('你支付的142.5金币中，95金币归爱丽丝（现在拥有985金币），47.5金币进了群奖池')
     expect(text(s)).toContain('你现在拥有857.5金币')
@@ -709,14 +816,37 @@ describe('赎身', () => {
 })
 
 describe('贫困线', () => {
-  it('贫困线的人不能购买奴隶：直接拒绝，不写库', async () => {
-    await give('bob', 1000, '鲍勃', { value: 95 })
-    await give('carol', 0, '卡罗尔')
+  it('实时身价 110 也可能垫底：不能购买奴隶，不写库', async () => {
+    config.poverty_count = 1
+    await give('bob', 1000, '鲍勃') // 110：高于初始实时身价，但仍低于凯罗尔的 120
+    await give('carol', 1500, '卡罗尔')
     const [s, rows] = await run('购买奴隶', '', { id: 'bob', name: '鲍勃', at: [{ id: 'carol', name: '卡罗尔' }] })
     expect(text(s)).toContain('不能购买奴隶')
     expect(rows).toBe(0)
     expect((await player('carol')).master).toBe('')
     expect(await fund()).toBe(0)
+  })
+
+  it('转账可在下一条命令前救出身价 110 的主人：90 豁免，到账后名下的人不会跑路', async () => {
+    config.poverty_count = 1
+    await give('alice', 1000, '爱丽丝') // 110，初始垫底
+    await give('bob', 1250, '鲍勃') // 115
+    await give('donor', 3000, '转账人') // 120，转出后仍为 120
+    await give('s1', 0, '一号', { master: 'alice', data: { boughtAt: 1 } }) // 90，虽然最低但豁免
+    const spectator = { id: 'spectator' }
+    const before = await marketEntries(spectator) // 用旁观者查询，不触发爱丽丝的跑路判定。
+    expect(before.find((line) => line.includes('爱丽丝'))).toContain('💰110 ⚠贫困')
+    expect(before.find((line) => line.includes('一号'))).toMatch(/💰90\s+👑爱丽丝$/)
+    expect(raw('s1')?.master).toBe('alice')
+
+    expect(text(await cmd('转账', '500', { id: 'donor', name: '转账人', at: [{ id: 'alice', name: '爱丽丝' }] }))).toContain('成功转账500金币给爱丽丝')
+    const [owned, rows] = await run('我的奴隶')
+    expect(text(owned)).toContain('拥有奴隶数量: 1')
+    expect(text(owned)).toContain('当前身价: 120')
+    expect(text(owned)).not.toMatch(/垫底|跑路/)
+    expect(rows).toBe(0)
+    expect(raw('s1')?.master).toBe('alice')
+    expect((await marketEntries()).find((line) => line.includes('鲍勃'))).toContain('💰115 ⚠贫困')
   })
 
   it('贫困的人名下奴隶在下一条命令时跑路：消息在最前面，奴隶变成自由身，只写奴隶那几行', async () => {
@@ -755,8 +885,57 @@ describe('贫困线', () => {
     expect(more).toBe(0)
   })
 
-  it('没人跌破初始身价时没有贫困线：5 个人都是 100，查看类命令零写入', async () => {
-    await give('alice', 100, '爱丽丝')
+  it('主人在跑路提交前收到金币，重算排名后保留关系并释放新垫底玩家名下的人', async () => {
+    config.poverty_count = 1
+    await give('bob', 500, '鲍勃') // 100，原先垫底
+    await give('alice', 1000, '爱丽丝', { master: 'bob', data: { boughtAt: 1 } }) // 110
+    await give('s1', 0, '一号', { master: 'alice', data: { boughtAt: 2 } }) // 90，豁免
+
+    const realRun = db.run.bind(db)
+    let arrived = false
+    db.run = async (sql, ...params) => {
+      if (!arrived && sql.includes('INSERT INTO {players}')) {
+        arrived = true
+        db.sqlite.prepare('UPDATE p_slavemarket_players SET currency = 1500, ver = ver + 1 WHERE group_id = ? AND user_id = ?').run(G, 'bob')
+      }
+      return realRun(sql, ...params)
+    }
+
+    const [s, rows] = await run('我的奴隶')
+    expect(arrived).toBe(true)
+    expect(s.replies[0]).toBe('你的身价在本群垫底（贫困线）：不能购买奴隶，一号跑路了')
+    expect(text(s)).toContain('主人: 鲍勃')
+    expect(raw('alice')?.master).toBe('bob')
+    expect(raw('s1')?.master).toBe('')
+    expect(rows).toBe(1)
+  })
+
+  it('自己在名下玩家跑路提交前收到金币，不会按旧排名解绑', async () => {
+    config.poverty_count = 1
+    await give('alice', 500, '爱丽丝') // 100，原先垫底
+    await give('bob', 1000, '鲍勃') // 110
+    await give('s1', 0, '一号', { master: 'alice', data: { boughtAt: 1 } })
+
+    const realRun = db.run.bind(db)
+    let arrived = false
+    db.run = async (sql, ...params) => {
+      if (!arrived && sql.includes('INSERT INTO {players}')) {
+        arrived = true
+        db.sqlite.prepare('UPDATE p_slavemarket_players SET currency = 1500, ver = ver + 1 WHERE group_id = ? AND user_id = ?').run(G, 'alice')
+      }
+      return realRun(sql, ...params)
+    }
+
+    const [s, rows] = await run('我的奴隶')
+    expect(arrived).toBe(true)
+    expect(text(s)).not.toMatch(/垫底|跑路/)
+    expect(text(s)).toContain('拥有奴隶数量: 1')
+    expect(raw('s1')?.master).toBe('alice')
+    expect(rows).toBe(0)
+  })
+
+  it('当期玩家都恰好是初始实时身价 90 时没有贫困线，查看类命令零写入', async () => {
+    await give('alice', 0, '爱丽丝')
     await give('s1', 0, '一号', { master: 'alice', data: { boughtAt: 1 } })
     await give('s2', 0, '二号', { master: 'alice', data: { boughtAt: 2 } })
     await give('bob', 0, '鲍勃')
@@ -786,13 +965,13 @@ describe('贫困线', () => {
     expect(await poorScans('银行信息', { id: 'bob', name: '鲍勃' })).toBe(0)
   })
 
-  it('读闸门：自己和主人的身价都不低就不扫全群，可能贫困的才扫', async () => {
-    await give('alice', 100, '爱丽丝') // 自由身，身价 100
-    await give('bob', 100, '鲍勃', { master: 'alice' }) // 奴隶，主人身价 100
-    await give('dave', 100, '戴夫', { value: 95 }) // 自由身，跌破初始身价
-    await give('carol', 100, '卡罗尔', { master: 'dave' }) // 奴隶，主人跌破了
+  it('读闸门：自己和主人都是默认实时身价时不扫，有入线可能才扫', async () => {
+    await give('alice', 0, '爱丽丝') // 自由身，当前身价 90
+    await give('bob', 0, '鲍勃', { master: 'alice' }) // 自己和主人都是 90
+    await give('dave', 1000, '戴夫') // 自由身，当前身价 110，也可能入线
+    await give('carol', 0, '卡罗尔', { master: 'dave' }) // 自己是 90，主人是 110
 
-    // 贫困线里的人身价一定低于初始身价：自己和主人都不低，查也不用查，也就没有写入
+    // 恰为默认实时身价就豁免，无须扫全群，也没有写入。
     const written = db.rowsWritten
     expect(await poorScans('银行信息')).toBe(0)
     expect(await poorScans('银行信息', { id: 'bob', name: '鲍勃' })).toBe(0)
@@ -823,7 +1002,7 @@ describe('贫困线', () => {
     // 指令列表里不写死数字：面板一改，规则说明跟着变
     config = { ...defaultConfig, buyback_premium_rate: 0.8, buyback_value_bonus: 0.3, rob_master_loot_multi: 0.6 }
     const tuned = text(await cmd('奴隶帮助'))
-    expect(tuned).toContain('1.8 倍身价买回自己，身价 +30%')
+    expect(tuned).toContain('1.8 倍实时身价买回自己，基础身价 +30%')
     expect(tuned).toContain('赃款 ×0.6')
     expect(tuned).not.toContain('1.5 倍')
     expect(tuned).not.toContain('减半')
@@ -847,10 +1026,10 @@ describe('抢劫', () => {
   })
 
   it('可以 @ 自己的主人，赃款减半；随机目标仍然排除主人', async () => {
-    await give('alice', 1000)
-    await give('bob', 0, '鲍勃')
-    await cmd('购买奴隶', '', { id: 'alice', name: '爱丽丝', at: [{ id: 'bob', name: '鲍勃' }] })
+    // 直接准备主仆关系，抢劫的分账与随机选人不依赖买卖或贫困线。
+    config.poverty_count = 0
     await give('alice', 300, '爱丽丝')
+    await give('bob', 100, '鲍勃', { master: 'alice', value: 95 })
     vi.spyOn(Math, 'random').mockReturnValue(0)
     // 群里只有主人和自己：不 @ 挑不到人
     expect(text(await cmd('抢劫', '', { id: 'bob', name: '鲍勃' }))).toBe('现在还没有可以抢劫的人')
@@ -1033,6 +1212,50 @@ describe('群奖池', () => {
     expect(text(await cmd('上周排行榜'))).toMatch(/上周群奖池（共1000金币）[\s\S]*爱丽丝 - 500💰/)
   })
 
+  it('只靠余额抬价也能进入身价榜前三：周奖按冻结榜发放，不能重复领', async () => {
+    await give('alice', 500, '爱丽丝', { value: 130 })
+    await give('bob', 500, '鲍勃', { value: 125 })
+    await give('carol', 500, '卡罗尔', { value: 115 })
+    await give('dave', 1500, '戴夫') // 从未买卖，基础身价仍为 100；按旧口径只排第四。
+    await addFund(db, G, 1000)
+    const ranks = /🥇 爱丽丝 - 130💎\n🥈 鲍勃 - 125💎\n🥉 戴夫 - 120💎\n4\. 卡罗尔 - 115💎/
+    expect(text(await cmd('奴隶身价排行榜'))).toMatch(ranks)
+
+    vi.setSystemTime(MONDAY)
+    const dave = { id: 'dave', name: '戴夫' }
+    const bank = await cmd('银行信息', '', dave)
+    expect(bank.replies[0]).toMatch(ranks)
+    expect(bank.replies[0]).toContain('🥉 戴夫 - 200💰')
+    expect(bank.replies[1]).toContain('你有待领的上周奖金200金币')
+    expect(await fund()).toBe(0)
+
+    expect(text(await cmd('领取奖金', '', dave))).toBe('领取到上周群奖池奖金200金币（身价榜第3名）\n当前余额：200金币')
+    const [repeat, rows] = await run('领取利息', '', dave)
+    expect(text(repeat)).toBe('上周的群奖池奖金你已经领过了')
+    expect(rows).toBe(0)
+    expect(text(await cmd('上周排行榜', '', dave))).toMatch(ranks) // 领奖后的新余额不能改动旧榜。
+  })
+
+  it('升级前的旧身价榜照原值回显，缺少奖池字段也能读', async () => {
+    await give('alice', 1500, '爱丽丝')
+    const legacyBoard = {
+      season: 1,
+      startedAt: WED - 7 * DAY,
+      endedAt: WED,
+      playerCount: 1,
+      currency: [{ id: 'alice', name: '爱丽丝', n: 1500 }],
+      value: [{ id: 'alice', name: '爱丽丝', n: 100 }],
+      slaves: [],
+      bank: [{ id: 'alice', name: '爱丽丝', level: 1 }],
+    }
+    db.sqlite.prepare('UPDATE p_slavemarket_groups SET board = ? WHERE group_id = ?').run(JSON.stringify(legacyBoard), G)
+    const [history, rows] = await run('上周排行榜')
+    expect(text(history)).toMatch(/上周身价排行榜[^]*🥇 爱丽丝 - 100💎/)
+    expect(text(history)).not.toContain('120💎')
+    expect(text(history)).toContain('上周群奖池是空的')
+    expect(rows).toBe(0)
+  })
+
   it('榜上不足三个人时，在有人头的名额之间分：两个人 62.5 / 37.5', async () => {
     await give('alice', 1000, '爱丽丝', { value: 500 })
     await give('bob', 1000, '鲍勃', { value: 300 })
@@ -1118,6 +1341,12 @@ describe('群奖池', () => {
 })
 
 describe('竞技', () => {
+  beforeEach(() => {
+    // 竞技这里验证基础身价与参赛费；自动跑路和买卖报价有各自的集成用例。
+    config.balance_value_slope = 0
+    config.poverty_count = 0
+  })
+
   /** alice 买了两个奴隶：各花 100 + 10，奖池里有 20 */
   async function ownTwo() {
     await give('alice', 10000)
@@ -1171,7 +1400,7 @@ describe('竞技', () => {
   })
 
   it('败者身价掉穿下限时停在 min_value', async () => {
-    config = { ...defaultConfig, min_value: 45 }
+    config.min_value = 45
     await ownTwo()
     await give('s1', 0, '一号', { value: 46 })
     vi.spyOn(Math, 'random').mockReturnValue(0.99)
@@ -1191,7 +1420,7 @@ describe('竞技', () => {
   })
 
   it('排位赛胜率看身价：奴隶身价比对手的「身价」越高越容易赢（采样）', async () => {
-    config = { ...defaultConfig, ignore_cd_users: ['alice'] } // 无视冷却，连着打
+    config.ignore_cd_users = ['alice'] // 无视冷却，连着打
     await give('alice', 100000)
     await give('s1', 0, '一号', { master: 'alice', data: { boughtAt: 1 } })
     vi.spyOn(Math, 'random').mockImplementation(seeded(20260923))
@@ -1719,7 +1948,7 @@ describe('轮盘', () => {
   it('帮助：规则说明里的轮盘，数字从配置来，冷却不是整分钟时说秒；抽成是 0 就不提；指令表里有「小游戏」', async () => {
     const s = text(await cmd('奴隶帮助'))
     expect(s).toContain(
-      '轮盘：押红、黑（各 18/37）或绿（开出 0，1/37）：押中红 / 黑返 2 倍、押中绿返 36 倍（含本金），没押中注就没了。一注 100–5000 金币，冷却 1分钟，赢的钱抽 5% 进群奖池。不影响身价和主仆关系',
+      '轮盘：押红、黑（各 18/37）或绿（开出 0，1/37）：押中红 / 黑返 2 倍、押中绿返 36 倍（含本金），没押中注就没了。一注 100–5000 金币，冷却 1分钟，赢的钱抽 5% 进群奖池。不改变基础身价或主仆关系',
     )
     expect(s).toMatch(/【小游戏】\n\/轮盘 \[金额\] \[红\|黑\|绿\] - .*按键需要 markdown 权限/)
     // 奖池的进项里多了轮盘的抽成（重置帮助里也是同一份清单）
@@ -1729,7 +1958,7 @@ describe('轮盘', () => {
 
     config = { ...defaultConfig, roulette_cooldown: 90, roulette_min_bet: 5, roulette_max_bet: 500, roulette_tax_rate: 0 }
     const tuned = text(await cmd('奴隶帮助'))
-    expect(tuned).toContain('一注 5–500 金币，冷却 90秒。不影响身价和主仆关系')
+    expect(tuned).toContain('一注 5–500 金币，冷却 90秒。不改变基础身价或主仆关系')
     expect(tuned).toContain('抢劫失败的罚金、决斗参赛费里没作为奖励发回的部分都进群奖池')
     expect(tuned).not.toContain('轮盘赢钱的抽成')
     expect(text(await cmd('奴隶重置帮助'))).not.toContain('轮盘赢钱的抽成')

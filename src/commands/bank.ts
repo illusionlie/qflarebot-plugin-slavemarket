@@ -1,6 +1,6 @@
 import type { Config } from '../config.js'
 import { type Game, type GameReply, noTarget } from '../game.js'
-import { type Bank, type Player, bankOf, nameOf, pendingInterest, protectOf, round2, touchBank } from '../model.js'
+import { type Bank, type Player, bankOf, liveValue, nameOf, pendingInterest, protectOf, round2, touchBank } from '../model.js'
 import { type FundPrize, fundAmount } from '../store.js'
 import { positiveInt } from '../targets.js'
 
@@ -67,6 +67,8 @@ export async function bankInfo(game: Game): Promise<GameReply> {
     '=====银行信息=====',
     `信用等级：${bank.level}`,
     `当前余额：${me.currency}金币`,
+    `基础身价：${me.value}金币`,
+    `当前身价：${liveValue(me, cfg)}金币`,
     `计息额度：${bank.limit}金币（超出部分不计息）`,
     `防盗率：${percent(protectOf(bank, cfg))}`,
     `升级费用：${bank.upgradePrice}金币`,

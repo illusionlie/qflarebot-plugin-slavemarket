@@ -1,19 +1,26 @@
 import copywriting from '../copywriting.json'
 import type { Config } from '../config.js'
 import { type Game, type GameReply, noTarget } from '../game.js'
-import { type Player, bankOf, clampValue, nameOf, pendingInterest, protectOf, round2, sample } from '../model.js'
+import { type Player, bankOf, clampValue, liveValue, nameOf, pendingInterest, protectOf, round2, sample } from '../model.js'
 import { marketHtml, renderImage } from '../render.js'
 import { loadGroupPlayers, loadSlaves, poorOf } from '../store.js'
 import { CALENDAR_WEEK, hoursMinutes, weekIndex } from '../time.js'
 import type { TargetToken } from '../targets.js'
 
-/** 市场顶部的提示行：文字版和图片版共用。贫困线关着（poverty_count = 0）就别提它 */
+/** 图文共用市场规则。手续费或贫困线关着，就不提示对应规则 */
 const marketTip = (cfg: Config) =>
-  ['按编号购买', cfg.purchase_tax_rate > 0 ? `手续费 ${round2(cfg.purchase_tax_rate * 100)}% 进群奖池` : '', cfg.poverty_count > 0 ? '⚠贫困线的人不能购买奴隶' : '']
+  [
+    '编号按基础身价从高到低排',
+    '显示当前身价，按购买时的当前身价结算',
+    cfg.purchase_tax_rate > 0 ? `另付 ${round2(cfg.purchase_tax_rate * 100)}% 手续费进群奖池` : '',
+    cfg.poverty_count > 0 ? '⚠贫困线的人不能购买奴隶' : '',
+  ]
     .filter(Boolean)
     .join(' · ')
 
-/** 市场的排序：身价从高到低。编号就是这个顺序里的位置，/购买奴隶 编号 用的也是它 */
+const marketUsage = '按编号购买：/购买奴隶 编号；也可 /购买奴隶 @群友'
+
+/** 编号按基础身价降序、同价按 openid 排；市场展示和按编号购买共用此顺序 */
 export function marketOrder(players: Player[]): Player[] {
   return [...players].sort((a, b) => b.value - a.value || a.id.localeCompare(b.id))
 }
@@ -31,11 +38,11 @@ export function mySlaves(game: Game): () => Promise<Player[]> {
 
 const money = (n: number) => n.toFixed(2)
 
-/** 奴隶市场（上游 slaveList.js）：本群所有人按身价排好，前 market_limit 个出图；贫困线的人标出来 */
+/** 奴隶市场保留旧期玩家；编号不变，但贫困线只看本期玩家 */
 export async function market(game: Game): Promise<GameReply> {
   const all = marketOrder(await loadGroupPlayers(game.db, game.groupId, game.group.season, game.cfg))
   // 全群玩家已经都在内存里，贫困线直接算，不多查一次
-  const poor = poorOf(all, game.cfg)
+  const poor = poorOf(all.filter((p) => p.isCurrent), game.cfg)
   const byId = new Map(all.map((p) => [p.id, p]))
   const masterName = (p: Player) => {
     if (!p.master) return ''
@@ -44,18 +51,18 @@ export async function market(game: Game): Promise<GameReply> {
   }
   const shown = all.slice(0, game.cfg.market_limit)
   if (!shown.length) return '市场里还没有人，先 /打工 赚点金币吧'
-  const rows = shown.map((p) => ({ id: p.id, name: nameOf(p), value: p.value, master: masterName(p), poor: poor.has(p.id) }))
+  const rows = shown.map((p) => ({ id: p.id, name: nameOf(p), quote: liveValue(p, game.cfg), master: masterName(p), poor: poor.has(p.id) }))
   const tip = marketTip(game.cfg)
-  const url = await renderImage(game.ctx, marketHtml(game.session.botId, rows, all.length - shown.length, tip))
+  const url = await renderImage(game.ctx, marketHtml(game.session.botId, rows, all.length - shown.length, tip, marketUsage))
   if (url) return { image: { url } }
-  const lines = rows.map((r, i) => `${i + 1}. ${r.name}  💰${r.value}${r.poor ? ' ⚠贫困' : ''}  👑${r.master || '自由身'}`)
+  const lines = rows.map((r, i) => `${i + 1}. ${r.name}  💰${r.quote}${r.poor ? ' ⚠贫困' : ''}  👑${r.master || '自由身'}`)
   const more = all.length > shown.length ? `\n…还有 ${all.length - shown.length} 人没列出` : ''
-  return `✨ 奴隶市场 ✨\n${tip}\n${lines.join('\n')}${more}\n按编号购买：/购买奴隶 编号`
+  return `✨ 奴隶市场 ✨\n${tip}\n${lines.join('\n')}${more}\n${marketUsage}`
 }
 
 /**
- * 购买奴隶（上游 purchaseSlaves.js）：目标是 @群友 或市场编号。价格 = 身价，买方另付手续费进群奖池；
- * 被买的人身价下降；钱全给被买的人（有主的话给原主人，被买的人额外得十分之一）
+ * 购买奴隶：按交易前的实时身价结算，买方另付手续费进群奖池；
+ * 被买的人调整基础身价。钱全给被买的人（有主的话给原主人，被买的人额外得十分之一）
  */
 export async function purchase(game: Game, tokens: TargetToken[]): Promise<GameReply> {
   const target = await resolveTarget(tokens[0], async () => marketOrder(await loadGroupPlayers(game.db, game.groupId, game.group.season, game.cfg)))
@@ -67,14 +74,15 @@ export async function purchase(game: Game, tokens: TargetToken[]): Promise<GameR
     const buyer = ps.get(game.userId)!
     const slave = ps.get(target)!
     const cfg = game.cfg
-    const price = round2(slave.value)
+    // CAS 重试会重新读取玩家；每次都用本次交易前的同一份报价结算
+    const price = liveValue(slave, cfg)
     const fee = round2(price * cfg.purchase_tax_rate)
     const total = round2(price + fee)
     const slaveName = nameOf(slave)
 
     if (slave.master === buyer.id) return { save: [], result: '你已经是他的主人了' }
     // 贫困线放在「买不起」「冷却中」前面：又贫困又钱不够的人，先让他知道真正卡住自己的是身价
-    if ((await game.poorSet(buyer.value)).has(buyer.id)) {
+    if ((await game.poorSetFor(buyer)).has(buyer.id)) {
       return { save: [], result: '你的身价在本群垫底（贫困线），不能购买奴隶，先 /打工 把身价提上去' }
     }
     if (buyer.currency < total) return { save: [], result: `你买不起！需要${money(total)}金币（含手续费${money(fee)}）` }
@@ -91,13 +99,13 @@ export async function purchase(game: Game, tokens: TargetToken[]): Promise<GameR
     slave.data.boughtAt = game.now
 
     const spent = `花费了${money(price)}金币（手续费${money(fee)}进群奖池），还剩${money(buyerLeft)}金币`
-    // 身价已经趴在下限时乘完不变，别写成「上涨」
+    // 基础身价已经趴在下限时乘完不变，别写成「上涨」
     const worth =
       slave.value < before
-        ? `身价下降${money(before)}->${money(slave.value)}`
+        ? `基础身价下降${money(before)}->${money(slave.value)}`
         : slave.value > before
-          ? `身价上涨${money(before)}->${money(slave.value)}`
-          : `身价不变，仍是${money(slave.value)}`
+          ? `基础身价上涨${money(before)}->${money(slave.value)}`
+          : `基础身价不变，仍是${money(slave.value)}`
 
     if (!slave.master) {
       slave.currency = round2(slave.currency + price)
@@ -138,15 +146,16 @@ export async function release(game: Game, tokens: TargetToken[]): Promise<GameRe
 }
 
 /**
- * 赎身（上游 BuyBackSelf.js）：身价 × (1 + 溢价) 买回自己，多付的部分进群奖池，主人实得身价 × 倍数；
- * 赎身后身价上涨。冷却、每周次数、按自然周清零的规则不变
+ * 赎身：按赎身前的实时身价乘以溢价倍率结算，主人实得实时身价 × 倍数，余款进群奖池。
+ * 赎身后基础身价上涨。冷却、每周次数、按自然周清零的规则不变
  */
 export async function buyBack(game: Game): Promise<GameReply> {
   return game.mutate<string>([game.userId], async (ps) => {
     const me = ps.get(game.userId)!
     const cfg = game.cfg
     if (!me.master) return { save: [], result: '你还没有主人，不需要赎身' }
-    const price = round2(me.value * (1 + cfg.buyback_premium_rate))
+    const quote = liveValue(me, cfg)
+    const price = round2(quote * (1 + cfg.buyback_premium_rate))
     if (me.currency < price) return { save: [], result: `你买不起自己！需要${price}金币` }
 
     // 次数按自然周算（上游要求「不同周且超过 7 天」才清零，周日用完次数、下周一还是赎不了）
@@ -158,7 +167,7 @@ export async function buyBack(game: Game): Promise<GameReply> {
 
     const owner = (await game.load([me.master])).get(me.master)!
     // 主人的份封顶在赎身价：倍数被配得比溢价还高时，不能凭空多出钱来
-    const masterGets = Math.min(price, round2(me.value * cfg.buyback_master_rate))
+    const masterGets = Math.min(price, round2(quote * cfg.buyback_master_rate))
     const toPool = round2(price - masterGets)
     me.currency = round2(me.currency - price)
     me.value = round2(me.value * (1 + cfg.buyback_value_bonus))
@@ -172,7 +181,7 @@ export async function buyBack(game: Game): Promise<GameReply> {
     return {
       save: [me, owner],
       tax: toPool,
-      result: `成功以${price}金币买回了自己！\n现在你的身价是${me.value}金币\n你支付的${price}金币中，${masterGets}金币归${nameOf(owner)}（现在拥有${owner.currency}金币），${toPool}金币进了群奖池\n你现在拥有${me.currency}金币`,
+      result: `成功以${price}金币买回了自己！\n现在你的身价是${me.value}金币（基础身价）\n你支付的${price}金币中，${masterGets}金币归${nameOf(owner)}（现在拥有${owner.currency}金币），${toPool}金币进了群奖池\n你现在拥有${me.currency}金币`,
     }
   })
 }
@@ -181,27 +190,29 @@ const MY_SLAVES_SHOWN = 50
 
 /** 我的奴隶（上游 mySlave.js，原来是合并转发）：序号给 /训练、/放生奴隶、/参加排位赛、/决斗 用 */
 export async function mySlaveList(game: Game): Promise<GameReply> {
+  const { cfg, now } = game
   const me = (await game.load([game.userId])).get(game.userId)!
   const slaves = await mySlaves(game)()
   const master = me.master ? nameOf((await game.load([me.master])).get(me.master)!) : '无'
-  const bank = bankOf(me, game.cfg, game.now)
+  const bank = bankOf(me, cfg, now)
   const lines = [
     '# 基础信息',
     `金币: ${me.currency}`,
-    `身价: ${me.value}`,
+    `基础身价: ${me.value}`,
+    `当前身价: ${liveValue(me, cfg)}`,
     `拥有奴隶数量: ${slaves.length}`,
     `主人: ${master}`,
-    `信用等级: Lv.${bank.level}（防盗率 ${round2(protectOf(bank, game.cfg) * 100)}%）`,
-    `可领利息: ${pendingInterest(bank, game.cfg, game.now)}金币`,
+    `信用等级: Lv.${bank.level}（防盗率 ${round2(protectOf(bank, cfg) * 100)}%）`,
+    `可领利息: ${pendingInterest(bank, cfg, now)}金币`,
   ]
   // 真跑到这一行时，名下的奴隶已经被命令外壳放跑了（game.ts 的 enforcePoverty），所以只说不能购买
-  if ((await game.poorSet(me.value)).has(game.userId)) lines.push('⚠ 你的身价在本群垫底（贫困线）：不能购买奴隶')
+  if ((await game.poorSetFor(me)).has(game.userId)) lines.push('⚠ 你的身价在本群垫底（贫困线）：不能购买奴隶')
   if (!slaves.length) {
     lines.push('你还没有奴隶')
   } else {
     lines.push(
       '# 我的奴隶',
-      ...slaves.slice(0, MY_SLAVES_SHOWN).map((s, i) => `${i + 1}. ${nameOf(s)}  身价: ${s.value}`),
+      ...slaves.slice(0, MY_SLAVES_SHOWN).map((s, i) => `${i + 1}. ${nameOf(s)}  基础身价: ${s.value}  当前身价: ${liveValue(s, cfg)}`),
     )
     if (slaves.length > MY_SLAVES_SHOWN) lines.push(`…还有 ${slaves.length - MY_SLAVES_SHOWN} 个没列出`)
     lines.push('序号可用于 /训练、/放生奴隶、/参加排位赛、/决斗')

@@ -1,7 +1,7 @@
 import type { OutgoingMessage, PluginContext } from '@qqbot/sdk'
 import type { Config } from './config.js'
 import type { Game, GameReply } from './game.js'
-import { nameOf } from './model.js'
+import { liveValue, nameOf } from './model.js'
 import { boardHtml, rankingHtml, renderImage } from './render.js'
 import { type BankEntry, type Board, type BoardEntry, type PrizeWinner, loadGroupPlayers } from './store.js'
 import { formatBeijing, isoWeek } from './time.js'
@@ -90,11 +90,13 @@ export async function lastWeekBoard(ctx: PluginContext<Config>, botId: string, b
 
 /** 奴隶身价 / 资金排行榜（上游 rankings.js）：本期前 15 */
 export async function currentRanking(game: Game, type: 'value' | 'currency'): Promise<GameReply> {
-  const label = type === 'value' ? '身价' : '资金'
-  const players = (await loadGroupPlayers(game.db, game.groupId, game.group.season, game.cfg))
-    .sort((a, b) => b[type] - a[type])
+  const byValue = type === 'value'
+  const label = byValue ? '身价' : '资金'
+  const players = await loadGroupPlayers(game.db, game.groupId, game.group.season, game.cfg, byValue)
+  const rows = players
+    .map((p) => ({ id: p.id, name: nameOf(p), value: byValue ? liveValue(p, game.cfg) : p.currency }))
+    .sort((a, b) => b.value - a.value || (byValue ? a.id.localeCompare(b.id) : 0))
     .slice(0, 15)
-  const rows = players.map((p) => ({ id: p.id, name: nameOf(p), value: p[type] }))
   const url = await renderImage(game.ctx, rankingHtml(game.session.botId, label, rows))
   if (url) return { image: { url } }
   return rankingLines(`${label}排行榜`, rows.map((r) => ({ name: r.name, text: `${r.value}${type === 'value' ? '💎' : '💰'}` })))

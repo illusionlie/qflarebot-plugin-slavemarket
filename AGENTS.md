@@ -22,5 +22,6 @@
 
 ## 提交与发布
 
-- 只在本次任务明确授权时提交或推送。发布目标是 [illusionlie 的 fork](https://github.com/illusionlie/qflarebot-plugin-slavemarket) 的 `main`，不是 clown145 上游。提交遵守仓库使用者的 `Co-Authored-By` 钩子要求；不要硬编码某次会话的模型名。
+- 每次完成修改并验证通过后，在交付前提交本次任务的改动，不把无关文件混进提交。提交遵守仓库使用者的 `Co-Authored-By` 钩子要求；不要硬编码某次会话的模型名。
+- 只在本次任务明确授权时推送。发布目标是 [illusionlie 的 fork](https://github.com/illusionlie/qflarebot-plugin-slavemarket) 的 `main`，不是 clown145 上游。
 - 推送后按实际提交核对 GitHub Actions 结果。提交、推送、CI 和部署分别报告；推送成功不代表机器人已经更新。
